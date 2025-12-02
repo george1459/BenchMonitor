@@ -15,6 +15,8 @@ export OPENAI_API_KEY=...
 export SEMANTIC_SCHOLAR_API_KEY=... # You can get one at https://www.semanticscholar.org/product/api
 benchmonitor track "SuperGLUE" --max-citations 15 --model gpt-4o-mini
 # Shortcut: `benchmonitor "SuperGLUE"` also works (the `track` subcommand is optional).
+# Attach benchmark PDFs directly via OpenAI Responses:
+# benchmonitor track "HybridQA" --use-responses
 ```
 
 You can optionally copy `.env.example` to `.env` to pre-load credentials plus any LLM parameters:
@@ -31,6 +33,7 @@ Environment knobs:
 | `AZURE_OPENAI_ENDPOINT` | Your Azure OpenAI resource endpoint. |
 | `AZURE_OPENAI_DEPLOYMENT` | Deployment name (or set `BENCHMONITOR_LLM_MODEL`). |
 | `AZURE_OPENAI_API_VERSION` | API version string for Azure OpenAI. |
+| `BENCHMONITOR_USE_RESPONSES` | Set to `1` to enable the OpenAI Responses API with PDF attachments. |
 | `BENCHMONITOR_CITATION_WORKERS` | Number of threads used to analyze citing papers in parallel (default `3`). |
 
 The Markdown table written to stdout lists all benchmark metrics (columns) and fills in any reported values; alternative metrics or extra commentary is preserved in the final columns so you can build a running leaderboard.
@@ -60,6 +63,10 @@ The CLI streams progress using Rich:
 - Shows an updated leaderboard table whenever a citing paper contributes new numbers, and again at completion.
 
 Use `--max-citations` if you want to limit how many of these updates appear.
+
+## PDF Attachments
+
+BenchMonitor no longer parses PDFs itself. When you run the tracker with `--use-responses` (or set `BENCHMONITOR_USE_RESPONSES=1`), it switches to the OpenAI Responses API and attaches each `openAccessPdf` URL as an `input_file` block. The LLM can then read tables and figures directly from the source PDF without any preprocessing. If you omit `--use-responses`, the tracker falls back to the abstract-only chat pipeline for compatibility (no attachments). Currently the Responses mode requires the standard OpenAI API; Azure OpenAI is supported only in the chat/abstract path.
 
 ## Testing
 

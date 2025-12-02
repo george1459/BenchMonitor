@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import logging
+import time
 from typing import Dict, Generator, Iterable, List, Optional
 
 import requests
@@ -17,6 +18,9 @@ class SemanticScholarClient:
     api_key: str
     base_url: str = "https://api.semanticscholar.org/graph/v1"
     timeout: int = 30
+    max_retries: int = 5
+    retry_backoff: float = 1.5
+    retry_statuses: tuple[int, ...] = (429, 500, 502, 503, 504)
     _session: requests.Session = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -26,9 +30,44 @@ class SemanticScholarClient:
     def _request(self, method: str, path: str, **kwargs) -> dict:
         url = f"{self.base_url}{path}"
         timeout = kwargs.pop("timeout", self.timeout)
-        response = self._session.request(method, url, timeout=timeout, **kwargs)
-        response.raise_for_status()
-        return response.json()
+        attempt = 0
+        while True:
+            try:
+                response = self._session.request(method, url, timeout=timeout, **kwargs)
+                response.raise_for_status()
+                return response.json()
+            except requests.HTTPError as exc:  # pragma: no cover - network failure paths
+                status = exc.response.status_code if exc.response is not None else None
+                if (
+                    status in self.retry_statuses
+                    and attempt < self.max_retries
+                ):
+                    delay = self.retry_backoff * (2**attempt)
+                    logger.warning(
+                        "Semantic Scholar request %s %s failed with status %s. Retrying in %.1fs.",
+                        method,
+                        path,
+                        status,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise
+            except requests.RequestException as exc:  # pragma: no cover - network failure paths
+                if attempt < self.max_retries:
+                    delay = self.retry_backoff * (2**attempt)
+                    logger.warning(
+                        "Semantic Scholar request %s %s raised %s. Retrying in %.1fs.",
+                        method,
+                        path,
+                        exc,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise
 
     def search_papers(
         self,

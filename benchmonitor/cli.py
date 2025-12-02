@@ -5,11 +5,13 @@ import os
 import typer
 
 from dotenv import load_dotenv
-from langchain_openai import AzureChatOpenAI, ChatOpenAI
 from rich.console import Console
 from rich.table import Table
 
+from langchain_openai import AzureChatOpenAI, ChatOpenAI
+
 from .config import TrackerConfig
+from .openai_responses import OpenAIResponsesClient
 from .reporting import RichReporter
 from .tracker import BenchmarkTracker
 
@@ -23,8 +25,8 @@ load_dotenv()
 
 
 def _build_llm(config: TrackerConfig):
-    temperature = float(os.environ.get("BENCHMONITOR_LLM_TEMPERATURE", "0"))
     provider = (config.llm_provider or "openai").lower()
+    temperature = float(os.environ.get("BENCHMONITOR_LLM_TEMPERATURE", "0"))
     if provider == "azure":
         endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT")
         api_key = os.environ.get("AZURE_OPENAI_API_KEY")
@@ -67,17 +69,36 @@ def _run_tracker(
     paper_id: str | None,
     paper_limit: int,
     auto_select: bool,
+    use_responses: bool,
 ) -> None:
     config = TrackerConfig.from_env(env=dict(os.environ))
     config.max_citations = max_citations
     if model:
         config.llm_model = model
     if provider:
-        config.llm_provider = provider
-    llm = _build_llm(config)
+        config.llm_provider = provider.lower()
+    config.use_openai_responses = use_responses
+    llm = None
+    responses_client = None
+    if config.use_openai_responses:
+        if (config.llm_provider or "openai").lower() == "azure":
+            raise typer.BadParameter(
+                "OpenAI Responses attachments currently require the standard OpenAI API. "
+                "Set `--provider openai`."
+            )
+        responses_client = OpenAIResponsesClient(
+            model=config.llm_model or os.environ.get("BENCHMONITOR_LLM_MODEL") or "gpt-4o-mini"
+        )
+    else:
+        llm = _build_llm(config)
     console = Console()
     reporter = RichReporter(console)
-    tracker = BenchmarkTracker(llm=llm, config=config, reporter=reporter)
+    tracker = BenchmarkTracker(
+        llm=llm,
+        responses_client=responses_client,
+        config=config,
+        reporter=reporter,
+    )
     original_paper = _resolve_original_paper(
         tracker,
         benchmark,
@@ -198,8 +219,10 @@ def track(
     model: str | None = typer.Option(
         None, "--model", help="Override the chat model, e.g. gpt-4o-mini"
     ),
-    provider: str = typer.Option(
-        None, "--provider", help="LLM provider: openai (default) or azure"
+    provider: str | None = typer.Option(
+        None,
+        "--provider",
+        help="LLM provider to use (openai or azure). Overrides BENCHMONITOR_LLM_PROVIDER.",
     ),
     paper_id: str | None = typer.Option(
         None, "--paper-id", help="Semantic Scholar paperId to pin as the benchmark"
@@ -214,15 +237,21 @@ def track(
         "--auto-select",
         help="Skip the interactive prompt and pick the top Semantic Scholar result",
     ),
+    use_responses: bool = typer.Option(
+        False,
+        "--use-responses/--no-use-responses",
+        help="Use the OpenAI Responses API with PDF attachments (OpenAI provider only)",
+    ),
 ):
     _run_tracker(
         benchmark,
         max_citations,
         model,
-        provider,
+        provider.lower() if provider else None,
         paper_id,
         paper_limit,
         auto_select,
+        use_responses,
     )
 
 
@@ -235,8 +264,10 @@ def main(
     model: str | None = typer.Option(
         None, "--model", help="Override the chat model, e.g. gpt-4o-mini"
     ),
-    provider: str = typer.Option(
-        None, "--provider", help="LLM provider: openai (default) or azure"
+    provider: str | None = typer.Option(
+        None,
+        "--provider",
+        help="LLM provider to use (openai or azure). Overrides BENCHMONITOR_LLM_PROVIDER.",
     ),
     paper_id: str | None = typer.Option(
         None, "--paper-id", help="Semantic Scholar paperId to pin as the benchmark"
@@ -250,6 +281,11 @@ def main(
         False,
         "--auto-select",
         help="Skip the interactive prompt and pick the top Semantic Scholar result",
+    ),
+    use_responses: bool = typer.Option(
+        False,
+        "--use-responses/--no-use-responses",
+        help="Use the OpenAI Responses API with PDF attachments (OpenAI provider only)",
     ),
 ) -> None:
     if ctx.invoked_subcommand:
@@ -267,10 +303,11 @@ def main(
         benchmark,
         max_citations,
         model,
-        provider,
+        provider.lower() if provider else None,
         paper_id,
         paper_limit,
         auto_select,
+        use_responses,
     )
 
 

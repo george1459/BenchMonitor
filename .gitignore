@@ -1,4 +1,5 @@
 .env
 benchmonitor/__pycache__/*
+benchmonitor/web/__pycache__/*
 benchmonitor.egg-info/*
 tests/__pycache__/*

@@ -137,17 +137,47 @@ class RichReporter(TrackerReporter):
         table = Table(box=box.MINIMAL_HEAVY_HEAD)
         table.add_column("Paper", style="bold", overflow="fold")
         table.add_column("Year", width=6)
+        table.add_column("Approach", overflow="fold")
         for metric in metrics:
             table.add_column(metric.name, overflow="fold")
         table.add_column("Alt Metrics", overflow="fold")
         table.add_column("Notes", overflow="fold")
         for entry in entries:
-            row = [entry.title, str(entry.year or "?")]
-            for metric in metrics:
-                row.append(entry.reported_metrics.get(metric.name, ""))
-            row.append("; ".join(entry.alternative_metrics))
-            row.append(entry.notes)
-            table.add_row(*row)
+            if entry.approach_results:
+                first_row = True
+                for approach in entry.approach_results:
+                    paper_cell = entry.title if first_row else ""
+                    year_cell = str(entry.year or "?") if first_row else ""
+                    alt_cell = "; ".join(entry.alternative_metrics) if first_row else ""
+                    notes_parts: list[str] = []
+                    if approach.notes:
+                        notes_parts.append(approach.notes)
+                    if first_row and entry.notes:
+                        notes_parts.append(entry.notes)
+                    metric_cells = [
+                        "; ".join(approach.metrics.get(metric.name, [])) or ""
+                        for metric in metrics
+                    ]
+                    row = [
+                        paper_cell,
+                        year_cell,
+                        approach.approach,
+                        *metric_cells,
+                        alt_cell,
+                        " | ".join(notes_parts),
+                    ]
+                    table.add_row(*row)
+                    first_row = False
+            else:
+                row = [
+                    entry.title,
+                    str(entry.year or "?"),
+                    "-",
+                    *["" for _ in metrics],
+                    "; ".join(entry.alternative_metrics),
+                    entry.notes,
+                ]
+                table.add_row(*row)
         return table
 
 
