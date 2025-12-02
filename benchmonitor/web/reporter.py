@@ -15,6 +15,9 @@ from . import models
 EventCallback = Callable[[dict], None]
 
 
+PLACEHOLDER_METRIC_NAME = "__no_metrics__"
+
+
 class StreamingReporter(TrackerReporter):
     """Reporter that persists results and streams incremental updates."""
 
@@ -83,6 +86,39 @@ class StreamingReporter(TrackerReporter):
         self.db.flush()
         return instance
 
+    def _upsert_progress(
+        self,
+        index: int,
+        paper: dict,
+        status: str,
+        reason: str | None = None,
+    ) -> None:
+        progress = (
+            self.db.query(models.RunProgress)
+            .filter_by(run_id=self.run_id, citation_index=index)
+            .one_or_none()
+        )
+        authors = self._clean_value(self._extract_author_names(paper))
+        if progress is None:
+            progress = models.RunProgress(
+                run_id=self.run_id,
+                citation_index=index,
+            )
+            self.db.add(progress)
+
+        progress.paper_id = paper.get("paperId") or paper.get("paper_id")
+        progress.title = self._clean_value(paper.get("title"))
+        progress.venue = self._clean_value(paper.get("venue"))
+        progress.url = self._clean_value(
+            paper.get("url") or (paper.get("openAccessPdf") or {}).get("url")
+        )
+        progress.year = paper.get("year")
+        progress.authors = authors or []
+        progress.status = status
+        if reason is not None:
+            progress.reason = self._clean_value(reason)
+        self.db.flush()
+
     # Reporter interface ---------------------------------------------------
 
     def log_start(self, benchmark_name: str) -> None:
@@ -124,11 +160,65 @@ class StreamingReporter(TrackerReporter):
             }
         )
 
+    def log_paper_lookup_start(self, benchmark_name: str, limit: int) -> None:
+        benchmark_clean = self._clean_value(benchmark_name) or benchmark_name
+        self._emit(
+            {
+                "type": "status",
+                "message": f"Searching Semantic Scholar for '{benchmark_clean}' (showing up to {limit} results)...",
+            }
+        )
+        self._emit(
+            {
+                "type": "paper_lookup",
+                "phase": "start",
+                "benchmark": benchmark_clean,
+                "limit": limit,
+            }
+        )
+
+    def log_paper_lookup_complete(self, benchmark_name: str, count: int) -> None:
+        benchmark_clean = self._clean_value(benchmark_name) or benchmark_name
+        self._emit(
+            {
+                "type": "status",
+                "message": f"Semantic Scholar returned {count} candidate paper{'s' if count != 1 else ''} for '{benchmark_clean}'.",
+            }
+        )
+        self._emit(
+            {
+                "type": "paper_lookup",
+                "phase": "complete",
+                "benchmark": benchmark_clean,
+                "count": count,
+            }
+        )
+
+    def log_metric_extraction_start(self, paper: dict) -> None:
+        title = self._clean_value(paper.get("title") or "Unknown")
+        self._emit(
+            {
+                "type": "status",
+                "message": f"Extracting benchmark metrics from '{title}'...",
+            }
+        )
+
+    def log_metric_extraction_complete(self, paper: dict, metric_count: int) -> None:
+        title = self._clean_value(paper.get("title") or "Unknown")
+        suffix = "s" if metric_count != 1 else ""
+        self._emit(
+            {
+                "type": "status",
+                "message": f"Finished extracting {metric_count} metric{suffix} from '{title}'.",
+            }
+        )
+
     def log_citation_total(self, count: int) -> None:
         self._emit({"type": "status", "message": f"Scanning up to {count} citing papers"})
         self._emit({"type": "citation_total", "count": count})
 
     def log_citation_fetch(self, index: int, paper: dict) -> None:
+        self._upsert_progress(index, paper, "analyzing")
         self._emit(
             {
                 "type": "citation",
@@ -147,6 +237,7 @@ class StreamingReporter(TrackerReporter):
         )
 
     def log_citation_skip(self, index: int, paper: dict, reason: str) -> None:
+        self._upsert_progress(index, paper, "skipped", reason=reason)
         self._emit(
             {
                 "type": "citation_skip",
@@ -165,6 +256,7 @@ class StreamingReporter(TrackerReporter):
 
     def log_entry_added(
         self,
+        citation_index: int,
         entry: BenchmarkEntry,
         metrics: Sequence[MetricDefinition],
         entries: Sequence[BenchmarkEntry],
@@ -243,11 +335,88 @@ class StreamingReporter(TrackerReporter):
                     raw_data=payload,
                 )
                 self.db.add(metric_row)
+        if not aggregate:
+            target_approaches = list(entry.approach_results)
+            if not target_approaches:
+                placeholder = {
+                    "approach": "No approach reported",
+                    "notes": "",
+                    "rank": 0,
+                }
+                target_approaches = [placeholder]  # type: ignore[list-item]
+            for approach in target_approaches:
+                approach_name = getattr(approach, "approach", None)
+                if approach_name is None and isinstance(approach, dict):
+                    approach_name = approach.get("approach")
+                if not approach_name:
+                    approach_name = "No approach reported"
+                approach_notes = getattr(approach, "notes", None)
+                if approach_notes is None and isinstance(approach, dict):
+                    approach_notes = approach.get("notes")
+                approach_rank = getattr(approach, "rank", None)
+                if approach_rank is None and isinstance(approach, dict):
+                    approach_rank = approach.get("rank")
+                payload = {
+                    "alternative_metrics": entry.alternative_metrics,
+                    "notes": entry.notes,
+                    "approach_notes": approach_notes or "",
+                    "rank": approach_rank or 0,
+                    "values": [],
+                    "paper": {
+                        "id": entry.paper_id,
+                        "title": entry.title,
+                        "authors": entry.authors,
+                        "url": entry.url or paper_row.url,
+                        "venue": paper_row.venue,
+                        "year": entry.year,
+                    },
+                }
+                payload = self._clean_value(payload)
+                existing_placeholder = (
+                    self.db.query(models.Metric)
+                    .filter_by(
+                        run_id=self.run_id,
+                        paper_id=entry.paper_id,
+                        approach=approach_name,
+                        metric_name=PLACEHOLDER_METRIC_NAME,
+                    )
+                    .one_or_none()
+                )
+                if existing_placeholder:
+                    existing_placeholder.metric_value = ""
+                    existing_placeholder.raw_data = payload
+                else:
+                    metric_row = models.Metric(
+                        run_id=self.run_id,
+                        paper_id=entry.paper_id,
+                        approach=approach_name,
+                        metric_name=PLACEHOLDER_METRIC_NAME,
+                        metric_value="",
+                        raw_data=payload,
+                    )
+                    self.db.add(metric_row)
         self.db.flush()
+
+        capture_count = len(entry.approach_results)
+        capture_message = f"{capture_count} approach{'es' if capture_count != 1 else ''} logged"
+        self._upsert_progress(
+            citation_index,
+            {
+                "paperId": entry.paper_id,
+                "title": entry.title,
+                "year": entry.year,
+                "venue": paper_row.venue,
+                "url": entry.url or paper_row.url,
+                "authors": entry.authors,
+            },
+            "captured",
+            capture_message,
+        )
 
         self._emit(
             {
                 "type": "entry_added",
+                "index": citation_index,
                 "paper_id": entry.paper_id,
                 "title": entry.title,
                 "year": entry.year,
@@ -266,6 +435,7 @@ class StreamingReporter(TrackerReporter):
                 ],
                 "alternative_metrics": entry.alternative_metrics,
                 "notes": entry.notes,
+                "reason": capture_message,
             }
         )
 

@@ -115,10 +115,38 @@ class BenchmarkTracker:
         else:
             original = original_paper
         self.reporter.log_original_paper(original)
+        self.reporter.log_metric_extraction_start(original)
         metrics = self._extract_metrics(benchmark_name, original)
+        self.reporter.log_metric_extraction_complete(original, len(metrics))
         metric_lookup = {m.name.lower(): m.name for m in metrics}
         entries: List[BenchmarkEntry] = []
         self.reporter.log_metric_schema(metrics)
+
+        # Always analyze the benchmark's original paper first
+        self.reporter.log_citation_fetch(0, original)
+        original_entry: Optional[BenchmarkEntry] = None
+        original_reason: str = "No benchmark metrics extracted"
+        try:
+            original_entry, original_reason = self._analyze_citation(
+                benchmark_name,
+                metric_lookup,
+                original,
+                force_process=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.reporter.log_failure(exc)
+            self.reporter.log_citation_skip(
+                0,
+                original,
+                f"Error during analysis: {exc}",
+            )
+        else:
+            if original_entry:
+                original_entry = self._rank_entry_with_llm(benchmark_name, metrics, original_entry)
+                entries.append(original_entry)
+                self.reporter.log_entry_added(0, original_entry, metrics, entries)
+            else:
+                self.reporter.log_citation_skip(0, original, original_reason)
 
         citations = list(
             self.client.iter_citations(
@@ -145,7 +173,9 @@ class BenchmarkTracker:
         )
 
     def _locate_original_paper(self, benchmark_name: str) -> dict:
+        self.reporter.log_paper_lookup_start(benchmark_name, 5)
         results = self.search_benchmark_candidates(benchmark_name, limit=5)
+        self.reporter.log_paper_lookup_complete(benchmark_name, len(results))
         if not results:
             raise RuntimeError(f"No Semantic Scholar results for '{benchmark_name}'.")
         logger.info("Selected %s as the benchmark paper", results[0].get("title"))
@@ -180,6 +210,8 @@ class BenchmarkTracker:
         benchmark_name: str,
         metric_lookup: Dict[str, str],
         paper: dict,
+        *,
+        force_process: bool = False,
     ) -> tuple[Optional[BenchmarkEntry], str]:
         abstract = paper.get("abstract")
         screening_text = None
@@ -193,7 +225,7 @@ class BenchmarkTracker:
                 screening_text = first_page
                 screening_source = "first page of PDF"
 
-        if screening_text:
+        if screening_text and not force_process:
             should_run, reason = self._should_process_citation(benchmark_name, paper, screening_text)
             if not should_run:
                 reason_text = reason or f"{screening_source or 'Screening'} suggests no benchmark experiments"
@@ -283,15 +315,17 @@ class BenchmarkTracker:
             return entries
         worker_count = max(1, self.config.citation_workers)
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            future_to_index = {
-                executor.submit(
+            future_to_index = {}
+            for index, paper in enumerate(citations, start=1):
+                self.reporter.log_citation_fetch(index, paper)
+                future = executor.submit(
                     self._analyze_citation,
                     benchmark_name,
                     metric_lookup,
                     paper,
-                ): index
-                for index, paper in enumerate(citations, start=1)
-            }
+                    force_process=False,
+                )
+                future_to_index[future] = index
             for future in as_completed(future_to_index):
                 index = future_to_index[future]
                 paper = citations[index - 1]
@@ -302,11 +336,10 @@ class BenchmarkTracker:
                         index, paper, f"Error during analysis: {exc}"
                     )
                     continue
-                self.reporter.log_citation_fetch(index, paper)
                 if entry:
                     entry = self._rank_entry_with_llm(benchmark_name, metrics, entry)
                     entries.append(entry)
-                    self.reporter.log_entry_added(entry, metrics, entries)
+                    self.reporter.log_entry_added(index, entry, metrics, entries)
                 else:
                     self.reporter.log_citation_skip(index, paper, reason)
         return entries

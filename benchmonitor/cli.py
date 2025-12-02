@@ -131,9 +131,11 @@ def _resolve_original_paper(
             ) from exc
         return paper
 
+    tracker.reporter.log_paper_lookup_start(benchmark, per_page)
     candidates = tracker.search_benchmark_candidates(
         benchmark, limit=per_page
     )
+    tracker.reporter.log_paper_lookup_complete(benchmark, len(candidates))
     if not candidates:
         raise typer.BadParameter(
             f"No Semantic Scholar results for '{benchmark}'."
@@ -172,9 +174,11 @@ def _prompt_for_paper(
             return candidates[0]
         if response in {"m", "more"}:
             current_limit += per_page
+            tracker.reporter.log_paper_lookup_start(benchmark, current_limit)
             candidates = tracker.search_benchmark_candidates(
                 benchmark, limit=current_limit
             )
+            tracker.reporter.log_paper_lookup_complete(benchmark, len(candidates))
             if not candidates:
                 console.print("No additional papers returned.")
             continue

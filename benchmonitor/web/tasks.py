@@ -26,6 +26,8 @@ class RunManager:
     def __init__(self) -> None:
         self._queues: Dict[UUID, asyncio.Queue] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._startup_retries = 3
+        self._startup_retry_delay = 3.0
 
     def _get_queue(self, run_id: UUID) -> asyncio.Queue:
         return self._queues.setdefault(run_id, asyncio.Queue())
@@ -110,7 +112,31 @@ class RunManager:
                     reporter.log_failure(exc)
                 return
 
-        await asyncio.to_thread(_run_sync)
+        attempt = 1
+        while True:
+            try:
+                await asyncio.to_thread(_run_sync)
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.exception(
+                    "Run %s failed to start on attempt %s/%s",
+                    run_id,
+                    attempt,
+                    self._startup_retries,
+                )
+                if attempt >= self._startup_retries:
+                    await self._report_startup_failure(run_id, exc)
+                    return
+                delay = self._startup_retry_delay
+                self.publish(
+                    run_id,
+                    {
+                        "type": "status",
+                        "message": f"Run initialization failed (attempt {attempt}/{self._startup_retries}); retrying in {delay:.0f}s",
+                    },
+                )
+                await asyncio.sleep(delay)
+                attempt += 1
 
     def _perform_run(
         self,
@@ -151,6 +177,29 @@ class RunManager:
             logger.info("Starting tracker for run %s benchmark %s", run_id, benchmark)
             print(f"[RunManager] starting tracker run={run_id} benchmark={benchmark}")
             tracker.analyze_benchmark(benchmark, original_paper=original_paper)
+
+    async def _report_startup_failure(self, run_id: UUID, error: Exception) -> None:
+        self.publish(
+            run_id,
+            {
+                "type": "status",
+                "message": "Run initialization failed; aborting.",
+            },
+        )
+
+        def _log_failure():
+            with get_session(write=True) as session:
+                reporter = StreamingReporter(
+                    run_id=run_id,
+                    db=session,
+                    publish_event=lambda event: self.publish(run_id, event),
+                )
+                reporter.log_failure(error)
+
+        try:
+            await asyncio.to_thread(_log_failure)
+        except Exception:  # noqa: BLE001
+            logger.exception("Unable to record startup failure for run %s", run_id)
 
 
 run_manager = RunManager()

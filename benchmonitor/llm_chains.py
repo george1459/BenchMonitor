@@ -150,9 +150,10 @@ def get_relevance_prompt_parser():
                 "Benchmark: {benchmark_name}\n"
                 "Paper title: {paper_title}\n"
                 "Abstract:\n{paper_abstract}\n\n"
-                "Does this abstract strongly suggest the paper runs experiments on the benchmark? "
+                "Does this abstract suggest the paper runs experiments on the benchmark? "
                 "Answer using the provided JSON schema, with `likely_reports` set to False when the benchmark "
-                "is mentioned only in background or related work.",
+                "is mentioned only in background or related work. However, if it is possible that the paper runs experiments on the benchmark, set `likely_reports` to True."
+                "This could be the case if the paper mentions that it conducts experiments on many benchmarks without specifying which one."
             ),
             (
                 "system",
@@ -189,7 +190,12 @@ def get_ranking_prompt_parser():
                 "You are an analyst who reviews benchmark result tables for a single paper. "
                 "Rank the approaches from best to worst based on the reported benchmark metrics. "
                 "Favor higher values unless the metric clearly indicates that lower is better. "
-                "Mention any important caveats in a concise note per approach.",
+                "Mention any important caveats in a concise note per approach. "
+                "Only rank approaches that appear in the provided summaries—do not invent new rows. "
+                "When multiple approaches are variations evaluated within this paper and a baseline is simply re-reported "
+                "from prior work (e.g., \"Human\" or a historical reference), ensure at least one approach actually studied in "
+                "this paper receives rank 1 even if a legacy baseline achieves a higher score. "
+                "Legacy baselines may be listed after the paper's own approaches, with notes explaining the comparison.",
             ),
             (
                 "human",

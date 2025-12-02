@@ -106,7 +106,6 @@ def search_runs(q: str = Query(..., min_length=2), session: Session = Depends(ge
         ]
     }
 
-
 @app.get("/admin", response_class=HTMLResponse)
 def admin_portal(
     _: TrackerConfig = Depends(require_admin),
@@ -324,24 +323,63 @@ async def create_run(
         timeout=config.request_timeout,
     )
     fields = tuple(DEFAULT_PAPER_FIELDS) + ("paperId", "externalIds")
+    fallback_payload = payload.get("paper_payload") or {}
+    fallback_reason = None
     try:
         original_paper = semantic_client.get_paper(paper_id, fields=fields)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=400, detail=f"Unable to fetch paper '{paper_id}': {exc}") from exc
+        if not fallback_payload:
+            raise HTTPException(status_code=400, detail=f"Unable to fetch paper '{paper_id}': {exc}") from exc
+        fallback_reason = f"Semantic Scholar lookup failed: {exc}"
+        original_paper = dict(fallback_payload)
+    else:
+        if fallback_payload:
+            merged = dict(fallback_payload)
+            merged.update(original_paper or {})
+            original_paper = merged
+
+    if not original_paper:
+        raise HTTPException(status_code=400, detail="Unable to retrieve original paper metadata.")
+    original_paper.setdefault("paperId", paper_id)
+    missing_fields = [
+        key
+        for key in ("title", "year", "venue", "url", "abstract", "authors")
+        if not original_paper.get(key)
+    ]
+    if missing_fields and fallback_payload:
+        for key in missing_fields:
+            value = fallback_payload.get(key)
+            if value:
+                original_paper[key] = value
+        if missing_fields:
+            message = (
+                "Original paper metadata was missing fields ("
+                + ", ".join(missing_fields)
+                + "); filled from cached candidate."
+            )
+            fallback_reason = f"{fallback_reason}. {message}" if fallback_reason else message
 
     run_id = uuid4()
     run = models.Run(
         id=run_id,
         benchmark=benchmark,
-        status="queued",
+        status="running",
         started_at=datetime.utcnow(),
         original_paper_id=paper_id,
     )
     write_session.add(run)
     write_session.flush()
+    write_session.commit()
     loop = asyncio.get_running_loop()
     run_manager.set_loop(loop)
-    run_manager.publish(run_id, {"type": "status", "message": "Run queued"})
+    if fallback_reason:
+        run_manager.publish(
+            run_id,
+            {
+                "type": "status",
+                "message": f"Using cached candidate metadata for original paper. {fallback_reason}",
+            },
+        )
     run_manager.launch(run_id, benchmark, use_responses, model, original_paper)
     return {"run_id": str(run_id)}
 
@@ -379,6 +417,27 @@ def get_run(run_id: UUID, session: Session = Depends(get_read_session)) -> dict:
             }
         )
 
+    progress_rows = (
+        session.query(models.RunProgress)
+        .filter(models.RunProgress.run_id == run_id)
+        .order_by(models.RunProgress.citation_index)
+        .all()
+    )
+    progress_payload = [
+        {
+            "citation_index": row.citation_index,
+            "paper_id": row.paper_id,
+            "status": row.status,
+            "reason": row.reason,
+            "title": row.title,
+            "venue": row.venue,
+            "url": row.url,
+            "year": row.year,
+            "authors": row.authors or [],
+        }
+        for row in progress_rows
+    ]
+
     if run.status != "completed":
         return {
             "id": str(run.id),
@@ -396,6 +455,7 @@ def get_run(run_id: UUID, session: Session = Depends(get_read_session)) -> dict:
             } if paper_row else None,
             "table_markdown": None,
             "metrics": [],
+            "progress_events": progress_payload,
         }
 
     return {
@@ -414,6 +474,7 @@ def get_run(run_id: UUID, session: Session = Depends(get_read_session)) -> dict:
         } if paper_row else None,
         "table_markdown": run.table_markdown,
         "metrics": metrics_rows,
+        "progress_events": progress_payload,
     }
 
 
@@ -439,6 +500,7 @@ INDEX_HTML = """
   <title>BenchMonitor</title>
   <style>
     :root {
+      color-scheme: dark light;
       --surface: #121417;
       --surface-elevated: #1c1f23;
       --surface-muted: #181b1f;
@@ -460,6 +522,25 @@ INDEX_HTML = """
       --serif: 'Spectral', 'Georgia', serif;
     }
 
+    :root.light {
+      --surface: #f7f8fb;
+      --surface-elevated: #ffffff;
+      --surface-muted: #f1f2f6;
+      --surface-soft: #ffffff;
+      --border: rgba(15, 17, 21, 0.1);
+      --border-strong: rgba(15, 17, 21, 0.16);
+      --accent: #0f70d7;
+      --accent-muted: rgba(15, 112, 215, 0.15);
+      --accent-secondary: #c05621;
+      --accent-secondary-muted: rgba(192, 86, 33, 0.2);
+      --success: #1b7c53;
+      --error: #a33434;
+      --text: #0f1115;
+      --text-muted: rgba(15, 17, 21, 0.55);
+      --text-soft: rgba(15, 17, 21, 0.46);
+      --shadow: 0 18px 40px rgba(15, 17, 21, 0.14);
+    }
+
     * {
       box-sizing: border-box;
     }
@@ -472,6 +553,11 @@ INDEX_HTML = """
       font-family: var(--sans);
       min-height: 100vh;
       line-height: 1.5;
+      transition: background 0.25s ease, color 0.25s ease;
+    }
+
+    :root.light body {
+      background: radial-gradient(circle at 20% 10%, rgba(15, 112, 215, 0.08), transparent 55%), var(--surface);
     }
 
     a { color: var(--accent); text-decoration: none; }
@@ -490,6 +576,10 @@ INDEX_HTML = """
       top: 0;
       z-index: 10;
       backdrop-filter: blur(10px);
+    }
+
+    :root.light .top-bar {
+      background: rgba(255, 255, 255, 0.92);
     }
 
     .brand {
@@ -527,6 +617,7 @@ INDEX_HTML = """
       padding: 2rem 3rem 3rem;
       display: grid;
       gap: 1.5rem;
+      background: var(--surface);
     }
 
     .app-layout {
@@ -552,6 +643,10 @@ INDEX_HTML = """
       overflow-y: auto;
       display: grid;
       gap: 1.2rem;
+    }
+
+    :root.light .sidebar {
+      background: var(--surface-elevated);
     }
 
     .sidebar-title {
@@ -620,6 +715,10 @@ INDEX_HTML = """
       background: linear-gradient(135deg, rgba(192, 124, 71, 0.12), transparent 60%);
       opacity: 0.6;
       pointer-events: none;
+    }
+
+    :root.light .panel::before {
+      background: linear-gradient(135deg, rgba(15, 112, 215, 0.12), transparent 60%);
     }
 
     .panel > * {
@@ -882,6 +981,10 @@ INDEX_HTML = """
       gap: 0.6rem;
     }
 
+    :root.light .summary-card {
+      background: var(--surface-elevated);
+    }
+
     .summary-card strong {
       color: var(--text);
     }
@@ -981,6 +1084,10 @@ INDEX_HTML = """
       background: rgba(255, 255, 255, 0.02);
     }
 
+    :root.light .legend-chip {
+      background: rgba(0, 0, 0, 0.02);
+    }
+
     .legend-chip::before {
       content: "";
       width: 10px;
@@ -1012,6 +1119,10 @@ INDEX_HTML = """
       grid-template-columns: 70px 1fr;
       column-gap: 1.1rem;
       align-items: start;
+    }
+
+    :root.light .progress-item {
+      background: var(--surface-elevated);
     }
 
     .progress-item::before {
@@ -1155,6 +1266,10 @@ INDEX_HTML = """
       color: rgba(255, 255, 255, 0.65);
     }
 
+    :root.light .progress-item.state-skipped .progress-title {
+      color: rgba(15, 17, 21, 0.55);
+    }
+
     .activity-heading {
       font-family: var(--sans);
       letter-spacing: 0.12em;
@@ -1217,7 +1332,157 @@ INDEX_HTML = """
       border-radius: 16px;
       overflow: hidden;
       background: var(--surface-muted);
-      table-layout: fixed;
+      table-layout: auto;
+      max-width: 100%;
+      --paper-ratio: 30%;
+      --approach-ratio: 18%;
+      --metrics-ratio: 40%;
+      --notes-ratio: 12%;
+    }
+
+    .results-table col.results-col-paper {
+      width: var(--paper-ratio);
+    }
+
+    .results-table col.results-col-approach {
+      width: var(--approach-ratio);
+    }
+
+    .results-table col.results-col-metrics {
+      width: var(--metrics-ratio);
+    }
+
+    .results-table col.results-col-notes {
+      width: var(--notes-ratio);
+    }
+
+    .metrics-footnote {
+      margin-top: 0.75rem;
+      font-size: 0.82rem;
+      color: var(--text-muted);
+      font-style: italic;
+    }
+
+    .note-only-section {
+      margin-top: 1.5rem;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1rem 1.25rem;
+      background: var(--surface-muted);
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.12);
+    }
+
+    :root.light .note-only-section {
+      box-shadow: 0 12px 28px rgba(15, 17, 21, 0.08);
+    }
+
+    .note-only-section h3 {
+      margin: 0 0 0.75rem;
+      font-size: 1.05rem;
+      letter-spacing: 0.05em;
+    }
+
+    .note-only-entry {
+      margin-top: 0.9rem;
+      padding-top: 0.9rem;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    :root.light .note-only-entry {
+      border-top: 1px solid rgba(15, 17, 21, 0.08);
+    }
+
+    .note-only-entry:first-of-type {
+      margin-top: 0.4rem;
+      padding-top: 0.4rem;
+      border-top: none;
+    }
+
+    .note-only-entry h4 {
+      margin: 0 0 0.35rem;
+      font-size: 0.98rem;
+      font-weight: 600;
+      word-break: break-word;
+      hyphens: auto;
+    }
+
+    .note-only-notes {
+      display: grid;
+      gap: 0.35rem;
+      font-size: 0.86rem;
+      color: var(--text);
+    }
+
+    .note-only-meta {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      margin-bottom: 0.35rem;
+    }
+
+    .note-only-alt {
+      font-size: 0.78rem;
+      color: var(--text-soft);
+      margin-top: 0.35rem;
+    }
+
+    .note-only-section {
+      margin-top: 1.5rem;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1rem 1.25rem;
+      background: var(--surface-muted);
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.12);
+    }
+
+    :root.light .note-only-section {
+      box-shadow: 0 12px 28px rgba(15, 17, 21, 0.08);
+    }
+
+    .note-only-section h3 {
+      margin: 0 0 0.75rem;
+      font-size: 1.05rem;
+      letter-spacing: 0.05em;
+    }
+
+    .note-only-entry {
+      margin-top: 0.9rem;
+      padding-top: 0.9rem;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    :root.light .note-only-entry {
+      border-top: 1px solid rgba(15, 17, 21, 0.08);
+    }
+
+    .note-only-entry:first-of-type {
+      margin-top: 0.4rem;
+      padding-top: 0.4rem;
+      border-top: none;
+    }
+
+    .note-only-entry h4 {
+      margin: 0 0 0.35rem;
+      font-size: 0.98rem;
+      font-weight: 600;
+    }
+
+    .note-only-notes {
+      display: grid;
+      gap: 0.35rem;
+      font-size: 0.86rem;
+      color: var(--text);
+    }
+
+    .note-only-meta {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      margin-bottom: 0.35rem;
+    }
+
+    .note-only-alt {
+      font-size: 0.78rem;
+      color: var(--text-soft);
+      margin-top: 0.35rem;
     }
 
     .results-table thead th {
@@ -1230,6 +1495,10 @@ INDEX_HTML = """
       padding: 0.75rem 0.9rem;
     }
 
+    :root.light .results-table thead th {
+      background: rgba(0, 0, 0, 0.04);
+    }
+
     .results-table tbody td {
       border-top: 1px solid rgba(255, 255, 255, 0.04);
       padding: 0.85rem 0.9rem;
@@ -1240,8 +1509,90 @@ INDEX_HTML = """
       background: transparent;
     }
 
+    :root.light .results-table tbody td {
+      border-top: 1px solid rgba(15, 17, 21, 0.08);
+    }
+
     .results-table tbody tr:nth-child(even) td {
       background: rgba(255, 255, 255, 0.015);
+    }
+
+    :root.light .results-table tbody tr:nth-child(even) td {
+      background: rgba(0, 0, 0, 0.02);
+    }
+
+    @media (max-width: 900px) {
+      .results-table {
+        border: none;
+        background: transparent;
+      }
+      .results-table thead {
+        display: none;
+      }
+      .results-table tbody {
+        display: grid;
+        gap: 1rem;
+      }
+      .results-table tbody tr {
+        display: block;
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 0.85rem 1rem;
+        background: var(--surface-muted);
+        box-shadow: 0 8px 20px rgba(0, 0, 0, 0.18);
+      }
+      :root.light .results-table tbody tr {
+        box-shadow: 0 8px 20px rgba(15, 17, 21, 0.1);
+      }
+      .results-table tbody tr.extra-approach-row {
+        margin-top: -0.6rem;
+      }
+      .results-table tbody tr.extra-approach-row.hidden {
+        display: none;
+      }
+      .results-table tbody td {
+        display: flex;
+        align-items: flex-start;
+        padding: 0.45rem 0;
+        border: none;
+      }
+      .results-table tbody td::before {
+        content: attr(data-label);
+        flex: 0 0 120px;
+        text-transform: uppercase;
+        letter-spacing: 0.12em;
+        font-size: 0.7rem;
+        font-family: var(--mono);
+        color: var(--text-muted);
+        margin-right: 0.75rem;
+      }
+      .results-table tbody td.paper-placeholder-cell {
+        display: none;
+      }
+      .results-table tbody td.results-metrics-cell {
+        flex-direction: column;
+      }
+      .results-table tbody td .metrics-subtable-wrap {
+        width: 100%;
+      }
+      .results-table tbody td .metrics-subtable {
+        width: 100%;
+      }
+      .results-table tbody td .metrics-subtable th,
+      .results-table tbody td .metrics-subtable td {
+        font-size: 0.8rem;
+        text-align: left;
+      }
+      .results-table tbody td .result-alt-metrics {
+        font-size: 0.78rem;
+      }
+      .results-table tbody td .notes-content div {
+        font-size: 0.82rem;
+      }
+      .results-table tbody td .approach-toggle {
+        width: 100%;
+        margin-top: 0.6rem;
+      }
     }
 
     .results-paper-cell,
@@ -1250,6 +1601,7 @@ INDEX_HTML = """
     .results-notes-cell {
       vertical-align: top;
       word-break: break-word;
+      font-family: var(--sans);
     }
 
     .results-approach-cell {
@@ -1358,6 +1710,10 @@ INDEX_HTML = """
       background: rgba(255, 255, 255, 0.015);
     }
 
+    :root.light .extra-approach-row td {
+      background: rgba(0, 0, 0, 0.02);
+    }
+
     .metrics-subtable-wrap {
       max-width: 100%;
       overflow-x: auto;
@@ -1412,6 +1768,8 @@ INDEX_HTML = """
       display: none;
     }
 
+    .theme-toggle,
+    .info-button,
     .admin-button {
       padding: 0.55rem 1.1rem;
       border-radius: 999px;
@@ -1422,29 +1780,18 @@ INDEX_HTML = """
       text-transform: uppercase;
       font-size: 0.74rem;
       cursor: pointer;
+      transition: border-color 0.2s ease, color 0.2s ease, background-color 0.2s ease;
     }
 
+    .theme-toggle:hover,
+    .info-button:hover,
     .admin-button:hover {
       border-color: var(--accent);
       color: var(--accent);
     }
 
-    .info-button {
-      padding: 0.55rem 1.1rem;
-      border-radius: 999px;
-      border: 1px solid rgba(199, 210, 254, 0.6);
-      background: transparent;
-      color: rgba(199, 210, 254, 0.92);
-      letter-spacing: 0.12em;
-      text-transform: uppercase;
-      font-size: 0.74rem;
-      cursor: pointer;
-      margin-right: 0.75rem;
-    }
-
-    .info-button:hover {
-      border-color: var(--accent);
-      color: var(--accent);
+    .theme-toggle {
+      margin-right: 0.5rem;
     }
 
     .admin-modal-backdrop {
@@ -1623,6 +1970,7 @@ INDEX_HTML = """
     </div>
     <div class=\"tagline\">Academic benchmark evaluation dashboard</div>
     <div class=\"top-bar-actions\">
+      <button id=\"theme-toggle\" class=\"theme-toggle\" aria-label=\"Toggle theme\">Light mode</button>
       <button id=\"info-button\" class=\"info-button\">What is this?</button>
       <button id=\"admin-button\" class=\"admin-button\">Admin</button>
     </div>
@@ -1769,6 +2117,7 @@ INDEX_HTML = """
     const candidateRunButton = document.getElementById('candidate-run-button');
     const selectedCandidateAction = document.getElementById('selected-candidate-action');
     const infoButton = document.getElementById('info-button');
+    const themeToggle = document.getElementById('theme-toggle');
     const infoModalBackdrop = document.getElementById('info-modal-backdrop');
     const infoModalClose = document.getElementById('info-modal-close');
     const adminButton = document.getElementById('admin-button');
@@ -1817,6 +2166,8 @@ INDEX_HTML = """
     const skippedPapers = new Set();
     let runMetricOrder = [];
     let runMetricLookup = new Map();
+    const NO_METRICS_PLACEHOLDER = '__no_metrics__';
+    const themeStorageKey = 'benchmonitor.theme';
     selectedCandidateAction.style.display = 'none';
     candidateRunButton.disabled = true;
     progressSummary.classList.remove('visible');
@@ -1828,6 +2179,17 @@ INDEX_HTML = """
       } else {
         searchStatus.style.display = 'none';
         searchStatus.textContent = '';
+      }
+    }
+
+    function applyThemePreference(theme) {
+      const root = document.documentElement;
+      if (theme === 'light') {
+        root.classList.add('light');
+        if (themeToggle) themeToggle.textContent = 'Dark mode';
+      } else {
+        root.classList.remove('light');
+        if (themeToggle) themeToggle.textContent = 'Light mode';
       }
     }
 
@@ -2094,6 +2456,7 @@ INDEX_HTML = """
         const rawName = row && row.metric_name ? String(row.metric_name).trim() : '';
         if (!rawName) return;
         const canonical = canonicalizeMetricName(rawName);
+        if (canonical === NO_METRICS_PLACEHOLDER) return;
         if (!names.has(canonical)) {
           names.add(canonical);
         }
@@ -2321,9 +2684,8 @@ INDEX_HTML = """
 
     function markAnalyzing(event) {
       if (!event || !event.paper) return;
-      const paperId = resolvePaperId(event.paper);
-      if (!paperId) return;
-      registerPaperMetadata(paperId, event.paper);
+      const paperId = resolvePaperId(event.paper) || `citation-${event.index ?? 0}`;
+      registerPaperMetadata(event.paper.paperId || paperId, event.paper);
       const entry = ensureProgressItem(paperId, event.paper, event.index);
       if (!entry) return;
       entry.element.classList.add('state-analyzing');
@@ -2336,10 +2698,9 @@ INDEX_HTML = """
 
     function markSkipped(event) {
       if (!event) return;
-      const paperId = event.paper_id || resolvePaperId(event.paper);
-      if (!paperId) return;
-      registerPaperMetadata(paperId, {
-        paper_id: paperId,
+      const paperId = resolvePaperId({ paperId: event.paper_id }) || resolvePaperId(event.paper) || `citation-${event.index ?? 0}`;
+      registerPaperMetadata(event.paper_id || paperId, {
+        paper_id: event.paper_id || paperId,
         title: event.title,
         year: event.year,
         venue: event.venue,
@@ -2364,12 +2725,14 @@ INDEX_HTML = """
       if (entry.statusNode) {
         entry.statusNode.innerHTML = `<span class="badge badge-skip">Skipped</span> ${escapeHtml(event.reason || 'Filtered out')}`;
       }
+      skippedPapers.add(String(paperId));
       progressFeed.scrollTop = progressFeed.scrollHeight;
     }
 
     function markCaptured(event) {
-      if (!event || !event.paper_id) return;
-      registerPaperMetadata(event.paper_id, {
+      if (!event) return;
+      const paperId = resolvePaperId({ paperId: event.paper_id }) || `citation-${event.index ?? 0}`;
+      registerPaperMetadata(event.paper_id || paperId, {
         paper_id: event.paper_id,
         title: event.title,
         year: event.year,
@@ -2378,24 +2741,94 @@ INDEX_HTML = """
         authors: event.authors,
       });
       const entry = ensureProgressItem(
-        event.paper_id,
+        paperId,
         {
-          paperId: event.paper_id,
+          paperId,
           title: event.title,
           year: event.year,
           venue: event.venue,
           url: event.url,
           authors: event.authors,
         },
-        null,
+        event.index ?? null,
       );
       if (!entry) return;
       entry.element.classList.remove('state-analyzing', 'state-skipped');
       entry.element.classList.add('state-complete');
       if (entry.statusNode) {
         const approachCount = event.approaches ? event.approaches.length : 0;
-        entry.statusNode.innerHTML = `<span class="badge badge-complete">Captured</span> ${approachCount} approach${approachCount === 1 ? '' : 'es'} logged`;
+        const message = event.reason || `${approachCount} approach${approachCount === 1 ? '' : 'es'} logged`;
+        entry.statusNode.innerHTML = `<span class="badge badge-complete">Captured</span> ${escapeHtml(message)}`;
       }
+      capturedPapers.add(String(paperId));
+      progressFeed.scrollTop = progressFeed.scrollHeight;
+    }
+
+    function renderProgressFromEvents(events) {
+      showProgressPanel();
+      progressFeed.innerHTML = '';
+      progressEntries.clear();
+      capturedPapers.clear();
+      skippedPapers.clear();
+      citationTotal = 0;
+
+      if (!Array.isArray(events) || !events.length) {
+        citationTotal = 0;
+        progressSummary.classList.remove('visible');
+        progressCapturedSegment.style.display = 'none';
+        progressSkippedSegment.style.display = 'none';
+        progressPendingSegment.style.display = 'none';
+        progressStats.textContent = 'Awaiting citation count...';
+        progressFeed.innerHTML = '<div class="empty-state">No citations processed yet.</div>';
+        return;
+      }
+
+      let maxIndex = 0;
+      events.forEach((event) => {
+        const index = Number(event.citation_index ?? 0);
+        const paperId = event.paper_id || `citation-${index}`;
+        const entry = ensureProgressItem(
+          paperId,
+          {
+            paperId,
+            title: event.title,
+            year: event.year,
+            venue: event.venue,
+            url: event.url,
+            authors: event.authors,
+          },
+          index,
+        );
+        if (!entry) return;
+
+        entry.element.classList.remove('state-analyzing', 'state-complete', 'state-skipped');
+        let statusHtml = '<span class="badge badge-analyzing">Queued</span> awaiting analysis';
+        if (event.status === 'captured') {
+          entry.element.classList.add('state-complete');
+          const message = event.reason || 'Captured results';
+          statusHtml = `<span class="badge badge-complete">Captured</span> ${escapeHtml(message)}`;
+          capturedPapers.add(String(paperId));
+        } else if (event.status === 'skipped') {
+          entry.element.classList.add('state-skipped');
+          const message = event.reason || 'Skipped';
+          statusHtml = `<span class="badge badge-skip">Skipped</span> ${escapeHtml(message)}`;
+          skippedPapers.add(String(paperId));
+        } else {
+          entry.element.classList.add('state-analyzing');
+          statusHtml = '<span class="badge badge-analyzing">Analyzing</span> scanning artifacts';
+        }
+        if (entry.statusNode) {
+          entry.statusNode.innerHTML = statusHtml;
+        }
+        maxIndex = Math.max(maxIndex, index);
+      });
+
+      citationTotal = Math.max(
+        events.length,
+        maxIndex,
+        capturedPapers.size + skippedPapers.size,
+      );
+      updateProgressBar();
       progressFeed.scrollTop = progressFeed.scrollHeight;
     }
 
@@ -2608,6 +3041,12 @@ INDEX_HTML = """
         }
         if (recentRuns.length) {
           renderSidebarRuns(recentRuns);
+        }
+        if (!runActive) {
+          renderProgressFromEvents(data.progress_events || []);
+        } else if (!progressEntries.size) {
+          progressFeed.innerHTML = '<div class="empty-state">Waiting for tracker to initialize…</div>';
+          progressSummary.classList.remove('visible');
         }
         const paperInfo = data.original_paper
           ? `${data.original_paper.title || 'Unknown'} (${data.original_paper.year || '?'})`
@@ -2849,7 +3288,12 @@ INDEX_HTML = """
         }
         const approach = bucket.approaches.get(approachName);
         const canonicalName = canonicalizeMetricName(row.metric_name);
-        approach.metrics[canonicalName] = row.metric_value;
+        if (canonicalName !== NO_METRICS_PLACEHOLDER) {
+          approach.metrics[canonicalName] = row.metric_value;
+        }
+        if (!bucket.entry_notes && row.raw_data?.notes) {
+          bucket.entry_notes = row.raw_data.notes;
+        }
       });
       grouped.forEach((bucket, paperId) => {
         const approaches = Array.from(bucket.approaches.values()).sort((a, b) => {
@@ -2861,6 +3305,7 @@ INDEX_HTML = """
         const namesForOrder = new Set(runMetricOrder);
         approaches.forEach((approachEntry) => {
           Object.keys(approachEntry.metrics || {}).forEach((metricName) => {
+            if (metricName === NO_METRICS_PLACEHOLDER) return;
             if (!namesForOrder.has(metricName)) {
               namesForOrder.add(metricName);
             }
@@ -2892,9 +3337,9 @@ INDEX_HTML = """
       table.className = 'results-table';
 
       const colgroup = document.createElement('colgroup');
-      ['32%', '18%', '30%', '20%'].forEach((width) => {
+      ['paper', 'approach', 'metrics', 'notes'].forEach((key) => {
         const col = document.createElement('col');
-        col.style.width = width;
+        col.className = `results-col-${key}`;
         colgroup.appendChild(col);
       });
       table.appendChild(colgroup);
@@ -2922,6 +3367,30 @@ INDEX_HTML = """
         const titleB = (b.title || '').toLowerCase();
         return titleA.localeCompare(titleB);
       });
+      const approachesCache = new Map();
+      const metricUsage = new Map();
+
+      const hasMetricValue = (value) => {
+        if (value === undefined || value === null) return false;
+        const trimmed = String(value).trim();
+        if (!trimmed) return false;
+        const normalized = trimmed.toLowerCase();
+        if (normalized === 'n/a' || normalized === 'na' || normalized === 'not available') return false;
+        if (normalized === '-' || normalized === '—') return false;
+        return true;
+      };
+
+      const trackMetric = (metricName, rawValue) => {
+        const canonical = canonicalizeMetricName(metricName);
+        if (!canonical) return null;
+        if (!metricUsage.has(canonical)) {
+          metricUsage.set(canonical, false);
+        }
+        if (hasMetricValue(rawValue)) {
+          metricUsage.set(canonical, true);
+        }
+        return canonical;
+      };
 
       ordered.forEach((paper) => {
         const approachesRaw = paper.approaches && paper.approaches.length
@@ -2934,6 +3403,75 @@ INDEX_HTML = """
                 notes: '',
               },
             ];
+        approachesCache.set(paper.paper_id, approachesRaw);
+        approachesRaw.forEach((approach) => {
+          Object.entries(approach.metrics || {}).forEach(([metricName, value]) => {
+            trackMetric(metricName, value);
+          });
+        });
+      });
+
+      runMetricOrder.forEach((name) => {
+        if (!metricUsage.has(name)) {
+          metricUsage.set(name, false);
+        }
+      });
+      const activeMetricColumns = reorderMetricNames(
+        runMetricOrder.filter((name) => metricUsage.get(name))
+      );
+      const inactiveMetricColumns = reorderMetricNames(
+        runMetricOrder.filter((name) => !metricUsage.get(name))
+      );
+
+      const metricCount = activeMetricColumns.length;
+      const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
+      const approachFloor = 16;
+      const notesFloor = 12;
+      const paperFloor = 26;
+      let metricsRatio = metricCount === 0 ? 30 : 28 + metricCount * 5;
+      metricsRatio = Math.max(28, Math.min(metricsRatio, 48));
+      const maxMetrics = 100 - (approachFloor + notesFloor + paperFloor);
+      metricsRatio = Math.min(metricsRatio, maxMetrics);
+      if (viewportWidth < 1200) {
+        metricsRatio = Math.min(metricsRatio, 40);
+      } else if (viewportWidth > 1600) {
+        metricsRatio = Math.min(48, metricsRatio + 2);
+      }
+      let remaining = 100 - metricsRatio;
+      let approachRatio = Math.max(approachFloor, Math.round(remaining * 0.25));
+      let notesRatio = Math.max(notesFloor, Math.round(remaining * 0.2));
+      let paperRatio = Math.max(paperFloor, remaining - approachRatio - notesRatio);
+      let total = metricsRatio + approachRatio + notesRatio + paperRatio;
+      if (total > 100) {
+        let diff = total - 100;
+        const adjust = [
+          { key: 'paper', value: () => paperRatio, set: (val) => { paperRatio = val; }, floor: paperFloor },
+          { key: 'approach', value: () => approachRatio, set: (val) => { approachRatio = val; }, floor: approachFloor },
+          { key: 'notes', value: () => notesRatio, set: (val) => { notesRatio = val; }, floor: notesFloor },
+        ];
+        for (const target of adjust) {
+          if (diff <= 0) break;
+          const available = target.value() - target.floor;
+          if (available <= 0) continue;
+          const delta = Math.min(available, diff);
+          target.set(target.value() - delta);
+          diff -= delta;
+        }
+      }
+      total = metricsRatio + approachRatio + notesRatio + paperRatio;
+      if (total < 100) {
+        paperRatio += 100 - total;
+      }
+      table.style.setProperty('--metrics-ratio', `${metricsRatio}%`);
+      table.style.setProperty('--approach-ratio', `${approachRatio}%`);
+      table.style.setProperty('--notes-ratio', `${notesRatio}%`);
+      table.style.setProperty('--paper-ratio', `${paperRatio}%`);
+      table.dataset.metricColumns = String(metricCount);
+
+      const noteOnlyPapers = [];
+
+      ordered.forEach((paper) => {
+        const approachesRaw = approachesCache.get(paper.paper_id) || [];
         const altMetrics = Array.from(
           new Set(
             (paper.alternative_metrics || [])
@@ -2942,33 +3480,51 @@ INDEX_HTML = """
           ),
         );
 
+        const approachRenderData = approachesRaw.map((approach) => {
+          const metricsMap = {};
+          Object.entries(approach.metrics || {}).forEach(([metricName, value]) => {
+            const canonical = trackMetric(metricName, value) || canonicalizeMetricName(metricName);
+            metricsMap[canonical] = String(value ?? '').trim();
+          });
+          const hasValues = activeMetricColumns.some((metricName) => {
+            const metricValue = metricsMap[metricName];
+            return hasMetricValue(metricValue);
+          });
+          return {
+            approach,
+            metricsMap,
+            hasValues,
+          };
+        });
+
+        const aggregatedNotes = new Set();
+        if (paper.entry_notes) {
+          const clean = String(paper.entry_notes).trim();
+          if (clean) aggregatedNotes.add(clean);
+        }
+        approachRenderData.forEach(({ approach }) => {
+          if (approach.notes) {
+            const clean = String(approach.notes).trim();
+            if (clean) aggregatedNotes.add(clean);
+          }
+        });
+
+        const hasAnyMetricValue = approachRenderData.some((item) => item.hasValues);
+        const hasAnyNotes = aggregatedNotes.size > 0 || altMetrics.length > 0;
+
+        if (!hasAnyMetricValue && hasAnyNotes) {
+          noteOnlyPapers.push({
+            paper,
+            notes: Array.from(aggregatedNotes),
+            altMetrics,
+          });
+          return;
+        }
+
         const extraRows = [];
         let toggleButton = null;
 
-        const metricColumnSet = new Set(runMetricOrder);
-        approachesRaw.forEach((approach) => {
-          Object.keys(approach.metrics || {}).forEach((metricName) => {
-            const canonical = canonicalizeMetricName(metricName);
-            if (canonical && !metricColumnSet.has(canonical)) {
-              metricColumnSet.add(canonical);
-            }
-          });
-        });
-        let metricColumns = reorderMetricNames(Array.from(metricColumnSet));
-        const hasExactMatch = metricColumns.some(
-          (name) => normalizeMetricName(name) === normalizeMetricName('Exact Match'),
-        );
-        const f1Canonical = canonicalizeMetricName('F1');
-        const hasF1 = metricColumns.some(
-          (name) => normalizeMetricName(name) === normalizeMetricName(f1Canonical),
-        );
-        if (hasExactMatch && !hasF1) {
-          metricColumnSet.add(f1Canonical);
-          setMetricOrder(Array.from(metricColumnSet));
-          metricColumns = reorderMetricNames(Array.from(metricColumnSet));
-        }
-
-        approachesRaw.forEach((approach, index) => {
+        approachRenderData.forEach(({ approach, metricsMap }, index) => {
           const row = document.createElement('tr');
           row.className = 'results-row';
           if (index !== 0) {
@@ -2978,19 +3534,20 @@ INDEX_HTML = """
 
           const paperCell = document.createElement('td');
           paperCell.className = 'results-paper-cell';
+          paperCell.dataset.label = 'Paper';
           if (index === 0) {
             const titleWrap = document.createElement('div');
             titleWrap.className = 'results-paper-title';
-            if (paper.url) {
-              const anchor = document.createElement('a');
-              anchor.href = paper.url;
-              anchor.target = '_blank';
-              anchor.rel = 'noopener noreferrer';
-              anchor.textContent = paper.title || paper.paper_id || 'Unknown';
-              titleWrap.appendChild(anchor);
-            } else {
-              titleWrap.textContent = paper.title || paper.paper_id || 'Unknown';
+            const titleLink = document.createElement('a');
+            titleLink.href = paper.url || '#';
+            titleLink.target = paper.url ? '_blank' : '_self';
+            titleLink.rel = paper.url ? 'noopener noreferrer' : '';
+            titleLink.textContent = paper.title || paper.paper_id || 'Unknown';
+            titleLink.className = 'paper-title-link';
+            if (!paper.url) {
+              titleLink.dataset.disabled = 'true';
             }
+            titleWrap.appendChild(titleLink);
             paperCell.appendChild(titleWrap);
             const attribution = formatPaperAttribution(paper);
             if (attribution) {
@@ -3013,6 +3570,7 @@ INDEX_HTML = """
 
           const approachCell = document.createElement('td');
           approachCell.className = 'results-approach-cell';
+          approachCell.dataset.label = 'Approach';
           const approachName = document.createElement('div');
           approachName.className = 'results-approach-name';
           approachName.textContent = approach.name || `Approach ${index + 1}`;
@@ -3029,13 +3587,9 @@ INDEX_HTML = """
 
           const metricsCell = document.createElement('td');
           metricsCell.className = 'results-metrics-cell';
-          const metricsMap = {};
-          Object.entries(approach.metrics || {}).forEach(([metricName, value]) => {
-            const canonical = canonicalizeMetricName(metricName);
-            metricsMap[canonical] = String(value ?? '').trim();
-          });
+          metricsCell.dataset.label = 'Metrics';
 
-          if (metricColumns.length) {
+          if (activeMetricColumns.length) {
             const subWrapper = document.createElement('div');
             subWrapper.className = 'metrics-subtable-wrap';
             const subtable = document.createElement('table');
@@ -3043,7 +3597,7 @@ INDEX_HTML = """
 
             const subHead = document.createElement('thead');
             const headRow = document.createElement('tr');
-            metricColumns.forEach((metricName) => {
+            activeMetricColumns.forEach((metricName) => {
               const th = document.createElement('th');
               th.textContent = metricName;
               headRow.appendChild(th);
@@ -3053,8 +3607,8 @@ INDEX_HTML = """
 
             const subBody = document.createElement('tbody');
             const valueRow = document.createElement('tr');
-            if (metricColumns.length) {
-              metricColumns.forEach((metricName) => {
+            if (activeMetricColumns.length) {
+              activeMetricColumns.forEach((metricName) => {
                 const metricValue = metricsMap[metricName] || '';
                 const td = document.createElement('td');
                 td.textContent = metricValue || '—';
@@ -3084,6 +3638,7 @@ INDEX_HTML = """
 
           const notesCell = document.createElement('td');
           notesCell.className = 'results-notes-cell';
+          notesCell.dataset.label = 'Notes';
           const notesContent = document.createElement('div');
           notesContent.className = 'notes-content';
 
@@ -3133,9 +3688,84 @@ INDEX_HTML = """
         }
       });
 
-      table.appendChild(tbody);
+      const hasMetricRows = tbody.children.length > 0;
       metricsOutput.innerHTML = '';
-      metricsOutput.appendChild(table);
+      if (hasMetricRows) {
+        table.appendChild(tbody);
+        metricsOutput.appendChild(table);
+        if (inactiveMetricColumns.length) {
+          const footnote = document.createElement('div');
+          footnote.className = 'metrics-footnote';
+          footnote.textContent = 'No recorded values for: ';
+          const strong = document.createElement('strong');
+          strong.textContent = inactiveMetricColumns.join(', ');
+          footnote.appendChild(strong);
+          metricsOutput.appendChild(footnote);
+        }
+      } else if (!noteOnlyPapers.length) {
+        metricsOutput.innerHTML = `<div class="empty-state">${emptyMessage}</div>`;
+      }
+
+      if (noteOnlyPapers.length) {
+        const noteSection = document.createElement('div');
+        noteSection.className = 'note-only-section';
+        const heading = document.createElement('h3');
+        heading.textContent = 'Papers with qualitative notes only';
+        noteSection.appendChild(heading);
+
+        noteOnlyPapers.forEach(({ paper, notes, altMetrics }) => {
+          const entry = document.createElement('div');
+          entry.className = 'note-only-entry';
+
+          const title = document.createElement('h4');
+          if (paper.url) {
+            const anchor = document.createElement('a');
+            anchor.href = paper.url;
+            anchor.target = '_blank';
+            anchor.rel = 'noopener noreferrer';
+            anchor.textContent = paper.title || paper.paper_id || 'Unknown';
+            title.appendChild(anchor);
+          } else {
+            title.textContent = paper.title || paper.paper_id || 'Unknown';
+          }
+          entry.appendChild(title);
+
+          const attribution = formatPaperAttribution(paper);
+          if (attribution) {
+            const meta = document.createElement('div');
+            meta.className = 'note-only-meta';
+            meta.textContent = attribution;
+            entry.appendChild(meta);
+          }
+
+          const notesBlock = document.createElement('div');
+          notesBlock.className = 'note-only-notes';
+          if (notes.length) {
+            notes.forEach((note) => {
+              const item = document.createElement('div');
+              item.textContent = note;
+              notesBlock.appendChild(item);
+            });
+          } else {
+            const placeholder = document.createElement('div');
+            placeholder.className = 'notes-empty';
+            placeholder.textContent = 'No notes provided.';
+            notesBlock.appendChild(placeholder);
+          }
+          entry.appendChild(notesBlock);
+
+          if (altMetrics.length) {
+            const alt = document.createElement('div');
+            alt.className = 'note-only-alt';
+            alt.textContent = `Mentioned metrics: ${altMetrics.join('; ')}`;
+            entry.appendChild(alt);
+          }
+
+          noteSection.appendChild(entry);
+        });
+
+        metricsOutput.appendChild(noteSection);
+      }
     }
 
     function openInfoModal() {
@@ -3293,6 +3923,7 @@ INDEX_HTML = """
       resetFeeds();
       resetResults('Awaiting first metrics...');
       resetProgressTracking();
+      progressFeed.innerHTML = '<div class="empty-state">Waiting for tracker to initialize…</div>';
       hideCandidateList();
       showProgressPanel();
       runActive = true;
@@ -3307,10 +3938,16 @@ INDEX_HTML = """
       console.log('Submitting run request', benchmark);
 
       try {
+        const selectedPaper = candidateLookup.get(selectedCandidateId) || null;
         const response = await fetch('/api/run', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ benchmark, paper_id: selectedCandidateId, use_responses: true }),
+          body: JSON.stringify({
+            benchmark,
+            paper_id: selectedCandidateId,
+            use_responses: true,
+            paper_payload: selectedPaper,
+          }),
         });
         if (!response.ok) {
           const text = await response.text();
@@ -3420,7 +4057,6 @@ INDEX_HTML = """
           updateRunControls();
           loadRun(currentRunId);
           loadRecentRuns();
-          renderResultsPanel('No metrics recorded yet.');
           if (currentCandidateList.length) {
             renderCandidates(currentCandidateList);
           }
@@ -3436,7 +4072,6 @@ INDEX_HTML = """
           postActivity('Run failed', event);
           runButton.disabled = false;
           loadRecentRuns();
-          renderResultsPanel('Awaiting first metrics...');
           runActive = false;
           progressPanel.classList.remove('progress-active');
           if (currentCandidateList.length) {
@@ -3503,6 +4138,29 @@ INDEX_HTML = """
       startRun(benchmark);
     });
 
+    const storedTheme = localStorage.getItem(themeStorageKey);
+    if (storedTheme) {
+      applyThemePreference(storedTheme);
+    } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+      applyThemePreference('light');
+    } else {
+      applyThemePreference('dark');
+    }
+    if (window.matchMedia) {
+      window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', (event) => {
+        if (!localStorage.getItem(themeStorageKey)) {
+          applyThemePreference(event.matches ? 'light' : 'dark');
+        }
+      });
+    }
+    if (themeToggle) {
+      themeToggle.addEventListener('click', () => {
+        const current = localStorage.getItem(themeStorageKey) || (document.documentElement.classList.contains('light') ? 'light' : 'dark');
+        const next = current === 'light' ? 'dark' : 'light';
+        localStorage.setItem(themeStorageKey, next);
+        applyThemePreference(next);
+      });
+    }
     if (infoButton) {
       infoButton.addEventListener('click', openInfoModal);
     }
@@ -3587,3 +4245,25 @@ def favicon() -> HTMLResponse:
 @app.on_event("startup")
 def _create_tables() -> None:
     Base.metadata.create_all(bind=engine_write)
+    .paper-title-link {
+      display: inline-block;
+      max-width: 100%;
+      text-decoration: none;
+      color: inherit;
+      border-bottom: 1px solid transparent;
+      transition: color 0.15s ease, border-color 0.15s ease;
+      word-break: break-word;
+      hyphens: auto;
+    }
+
+    .paper-title-link:hover,
+    .paper-title-link:focus {
+      color: var(--accent);
+      border-color: var(--accent-muted);
+    }
+
+    .paper-title-link[data-disabled='true'] {
+      cursor: default;
+      border-color: transparent;
+      color: inherit;
+    }

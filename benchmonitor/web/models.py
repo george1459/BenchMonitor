@@ -10,6 +10,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -41,6 +42,9 @@ class Run(Base):
         back_populates="run", cascade="all, delete-orphan"
     )
     metrics: Mapped[List["Metric"]] = relationship(
+        back_populates="run", cascade="all, delete-orphan"
+    )
+    progress_events: Mapped[List["RunProgress"]] = relationship(
         back_populates="run", cascade="all, delete-orphan"
     )
 
@@ -88,3 +92,26 @@ class Metric(Base):
     raw_data: Mapped[dict] = mapped_column(JSON, default=dict)
 
     run: Mapped[Run] = relationship(back_populates="metrics")
+
+
+class RunProgress(Base):
+    __tablename__ = "run_progress"
+
+    run_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("runs.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    citation_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    paper_id: Mapped[Optional[str]] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(32), default="analyzing")
+    reason: Mapped[Optional[str]] = mapped_column(Text)
+    title: Mapped[Optional[str]] = mapped_column(Text)
+    venue: Mapped[Optional[str]] = mapped_column(Text)
+    url: Mapped[Optional[str]] = mapped_column(Text)
+    year: Mapped[Optional[int]] = mapped_column()
+    authors: Mapped[list] = mapped_column(JSON, default=list)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+    run: Mapped[Run] = relationship(back_populates="progress_events")

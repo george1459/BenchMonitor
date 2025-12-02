@@ -25,6 +25,18 @@ class TrackerReporter:
     def log_metric_schema(self, metrics: Sequence["MetricDefinition"]) -> None:
         return None
 
+    def log_paper_lookup_start(self, benchmark_name: str, limit: int) -> None:
+        return None
+
+    def log_paper_lookup_complete(self, benchmark_name: str, count: int) -> None:
+        return None
+
+    def log_metric_extraction_start(self, paper: dict) -> None:
+        return None
+
+    def log_metric_extraction_complete(self, paper: dict, metric_count: int) -> None:
+        return None
+
     def log_citation_total(self, count: int) -> None:
         return None
 
@@ -36,6 +48,7 @@ class TrackerReporter:
 
     def log_entry_added(
         self,
+        citation_index: int,
         entry: "BenchmarkEntry",
         metrics: Sequence["MetricDefinition"],
         entries: Sequence["BenchmarkEntry"],
@@ -79,6 +92,27 @@ class RichReporter(TrackerReporter):
             table.add_row(metric.name, metric.description, metric.formula or "-")
         self.console.print(table)
 
+    def log_paper_lookup_start(self, benchmark_name: str, limit: int) -> None:
+        self.console.print(
+            f"[cyan]Searching Semantic Scholar for '{benchmark_name}' (showing up to {limit} results)...[/cyan]"
+        )
+
+    def log_paper_lookup_complete(self, benchmark_name: str, count: int) -> None:
+        plural = "s" if count != 1 else ""
+        self.console.print(
+            f"[cyan]Semantic Scholar returned {count} candidate paper{plural} for '{benchmark_name}'.[/cyan]"
+        )
+
+    def log_metric_extraction_start(self, paper: dict) -> None:
+        title = paper.get("title", "Unknown")
+        self.console.print(f"[cyan]Extracting benchmark metrics from '{title}'...[/cyan]")
+
+    def log_metric_extraction_complete(self, paper: dict, metric_count: int) -> None:
+        title = paper.get("title", "Unknown")
+        self.console.print(
+            f"[cyan]Finished extracting {metric_count} metric{'s' if metric_count != 1 else ''} from '{title}'.[/cyan]"
+        )
+
     def log_citation_fetch(self, index: int, paper: dict) -> None:
         title = paper.get("title", "Unnamed")
         self.console.print(f"[yellow]→[/yellow] Inspecting paper #{index}: {title}")
@@ -96,6 +130,7 @@ class RichReporter(TrackerReporter):
 
     def log_entry_added(
         self,
+        citation_index: int,
         entry: "BenchmarkEntry",
         metrics: Sequence["MetricDefinition"],
         entries: Sequence["BenchmarkEntry"],
