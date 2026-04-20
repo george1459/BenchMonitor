@@ -65,6 +65,23 @@ class PaperBenchmarkAnalysis(BaseModel):
     )
 
 
+class BenchmarkIdentity(BaseModel):
+    benchmark_name: str = Field(
+        ...,
+        description="Concise benchmark name as it should appear in summaries (avoid paper titles)",
+    )
+    confidence: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Confidence that the suggested name reflects the benchmark's common usage",
+    )
+    rationale: str = Field(
+        default="",
+        description="Brief explanation backing the chosen benchmark name",
+    )
+
+
 class BenchmarkRelevance(BaseModel):
     likely_reports: bool = Field(
         ...,
@@ -206,6 +223,34 @@ def get_ranking_prompt_parser():
                 "Return JSON describing the approaches in ranked order. Use rank=1 for the strongest "
                 "approach. If two approaches tie, assign the same rank but preserve their listed order. "
                 "Respond using the schema: {format_instructions}",
+            ),
+        ]
+    )
+    prompt = prompt.partial(format_instructions=parser.get_format_instructions())
+    return prompt, parser
+
+
+def get_benchmark_identity_prompt_parser():
+    parser = PydanticOutputParser(pydantic_object=BenchmarkIdentity)
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You read benchmark papers and identify the concise benchmark name used by the community. "
+                "Prefer the short name that appears in tables or is commonly cited (e.g., 'SQuAD' instead of a full paper title). "
+                "If you are unsure, reuse the provided fallback name.",
+            ),
+            (
+                "human",
+                "Fallback name: {fallback_name}\n"
+                "Paper title: {paper_title}\n"
+                "Excerpt:\n{paper_text}\n\n"
+                "Suggest the benchmark's commonly used name, keeping it under 10 words, and avoid surrounding quotes. "
+                "If no better name is apparent, return the fallback name.",
+            ),
+            (
+                "system",
+                "Respond using JSON: {format_instructions}",
             ),
         ]
     )

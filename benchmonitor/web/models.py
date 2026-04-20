@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     Column,
     DateTime,
     ForeignKey,
@@ -37,6 +38,7 @@ class Run(Base):
     notes: Mapped[Optional[str]] = mapped_column(Text)
     error_message: Mapped[Optional[str]] = mapped_column(Text)
     table_markdown: Mapped[Optional[str]] = mapped_column(Text)
+    skip_abstract: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
     papers: Mapped[List["RunPaper"]] = relationship(
         back_populates="run", cascade="all, delete-orphan"

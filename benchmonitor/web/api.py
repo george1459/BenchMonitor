@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sse_starlette.sse import EventSourceResponse
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from pathlib import Path
@@ -51,6 +51,16 @@ def get_read_session() -> Session:
 def get_write_session() -> Session:
     with get_session(write=True) as session:
         yield session
+
+
+def _bool_with_default(value: Any, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.lower() not in {"0", "false", "no", "off"}
+    return bool(value)
 
 
 def require_admin(credentials: HTTPBasicCredentials = Depends(security)) -> TrackerConfig:
@@ -101,6 +111,7 @@ def search_runs(q: str = Query(..., min_length=2), session: Session = Depends(ge
                 "started_at": run.started_at,
                 "finished_at": run.finished_at,
                 "original_paper_id": run.original_paper_id,
+                "skip_abstract": _bool_with_default(getattr(run, "skip_abstract", None), True),
             }
             for run in runs
         ]
@@ -121,6 +132,11 @@ def admin_portal(
     for run in runs:
         started = run.started_at.isoformat() if run.started_at else "-"
         finished = run.finished_at.isoformat() if run.finished_at else "-"
+        skip_label = (
+            "SKIP based on abstract scan: ON"
+            if getattr(run, "skip_abstract", True)
+            else "SKIP based on abstract scan: OFF"
+        )
         rows.append(
             f"""
             <tr>
@@ -128,6 +144,7 @@ def admin_portal(
               <td>{started}</td>
               <td>{finished}</td>
               <td>{run.original_paper_id or ''}</td>
+              <td>{skip_label}</td>
               <td>
                 <form method="post" action="/admin/delete" onsubmit="return confirm('Delete run {run.benchmark}?');">
                   <input type="hidden" name="run_id" value="{run.id}">
@@ -137,7 +154,7 @@ def admin_portal(
             </tr>
             """
         )
-    rows_html = "\n".join(rows) if rows else '<tr><td colspan="5">No completed runs found.</td></tr>'
+    rows_html = "\n".join(rows) if rows else '<tr><td colspan="6">No completed runs found.</td></tr>'
     html = f"""
     <!DOCTYPE html>
     <html lang="en">
@@ -253,6 +270,7 @@ def admin_runs_json(
                 "started_at": run.started_at,
                 "finished_at": run.finished_at,
                 "original_paper_id": run.original_paper_id,
+                "skip_abstract": _bool_with_default(getattr(run, "skip_abstract", None), True),
             }
             for run in runs
         ]
@@ -294,6 +312,7 @@ def recent_runs(
                 "status": run.status,
                 "started_at": run.started_at,
                 "finished_at": run.finished_at,
+                "skip_abstract": _bool_with_default(getattr(run, "skip_abstract", None), True),
             }
             for run in runs
         ]
@@ -313,8 +332,9 @@ async def create_run(
         raise HTTPException(status_code=400, detail="paper_id is required; select a candidate paper first")
     use_responses = bool(payload.get("use_responses", True))
     model = payload.get("model")
+    skip_abstract = _bool_with_default(payload.get("skip_abstract"), True)
     print(
-        f"[API] Received run request benchmark={benchmark} use_responses={use_responses} model={model} paper_id={paper_id}"
+        f"[API] Received run request benchmark={benchmark} use_responses={use_responses} model={model} paper_id={paper_id} skip_abstract={skip_abstract}"
     )
 
     config = TrackerConfig.from_env()
@@ -366,6 +386,7 @@ async def create_run(
         status="running",
         started_at=datetime.utcnow(),
         original_paper_id=paper_id,
+        skip_abstract=skip_abstract,
     )
     write_session.add(run)
     write_session.flush()
@@ -380,7 +401,7 @@ async def create_run(
                 "message": f"Using cached candidate metadata for original paper. {fallback_reason}",
             },
         )
-    run_manager.launch(run_id, benchmark, use_responses, model, original_paper)
+    run_manager.launch(run_id, benchmark, use_responses, model, original_paper, skip_abstract)
     return {"run_id": str(run_id)}
 
 
@@ -446,6 +467,7 @@ def get_run(run_id: UUID, session: Session = Depends(get_read_session)) -> dict:
             "started_at": run.started_at,
             "finished_at": run.finished_at,
             "original_paper_id": run.original_paper_id,
+            "skip_abstract": _bool_with_default(getattr(run, "skip_abstract", None), True),
             "original_paper": {
                 "id": paper_row.id,
                 "title": paper_row.title,
@@ -465,6 +487,7 @@ def get_run(run_id: UUID, session: Session = Depends(get_read_session)) -> dict:
         "started_at": run.started_at,
         "finished_at": run.finished_at,
         "original_paper_id": run.original_paper_id,
+        "skip_abstract": _bool_with_default(getattr(run, "skip_abstract", None), True),
         "original_paper": {
             "id": paper_row.id,
             "title": paper_row.title,
@@ -865,8 +888,32 @@ INDEX_HTML = """
     .candidate-footer {
       margin-top: 1rem;
       display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+
+    .candidate-footer-actions {
+      display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+
+    .skip-toggle {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      font-family: var(--sans);
+      font-size: 0.82rem;
+      color: var(--text-soft);
+    }
+
+    .skip-toggle input[type="checkbox"] {
+      width: 1.1rem;
+      height: 1.1rem;
+      accent-color: var(--accent);
+      cursor: pointer;
     }
 
     #selected-candidate-action {
@@ -1256,17 +1303,20 @@ INDEX_HTML = """
       border-color: rgba(61, 164, 119, 0.7);
     }
 
-    .progress-item.state-skipped {
+    .progress-item.state-skipped,
+    .progress-item.state-no-report {
       border-color: rgba(196, 99, 99, 0.45);
       background: rgba(196, 99, 99, 0.08);
     }
 
-    .progress-item.state-skipped .progress-title {
+    .progress-item.state-skipped .progress-title,
+    .progress-item.state-no-report .progress-title {
       text-decoration: line-through;
       color: rgba(255, 255, 255, 0.65);
     }
 
-    :root.light .progress-item.state-skipped .progress-title {
+    :root.light .progress-item.state-skipped .progress-title,
+    :root.light .progress-item.state-no-report .progress-title {
       color: rgba(15, 17, 21, 0.55);
     }
 
@@ -1626,6 +1676,29 @@ INDEX_HTML = """
     }
 
     .results-paper-title a {
+      color: inherit;
+    }
+
+    .paper-title-link {
+      display: inline-block;
+      max-width: 100%;
+      text-decoration: none;
+      color: inherit;
+      border-bottom: 1px solid transparent;
+      transition: color 0.15s ease, border-color 0.15s ease;
+      word-break: break-word;
+      hyphens: auto;
+    }
+
+    .paper-title-link:hover,
+    .paper-title-link:focus {
+      color: var(--accent);
+      border-color: var(--accent-muted);
+    }
+
+    .paper-title-link[data-disabled='true'] {
+      cursor: default;
+      border-bottom-color: transparent;
       color: inherit;
     }
 
@@ -1999,11 +2072,17 @@ INDEX_HTML = """
         <div id=\"candidate-list-column\">
           <div id=\"candidates\" class=\"candidate-list\"></div>
           <div class=\"candidate-footer\">
-            <div id=\"selected-candidate-action\">
-              <span class=\"candidate-meta\">Candidate selected.</span>
-              <button id=\"candidate-run-button\">Start Run</button>
+            <label class=\"skip-toggle\">
+              <input type=\"checkbox\" id=\"skip-abstract-checkbox\" checked />
+              Skip citations by screening abstracts
+            </label>
+            <div class=\"candidate-footer-actions\">
+              <div id=\"selected-candidate-action\">
+                <span class=\"candidate-meta\">Candidate selected.</span>
+                <button id=\"candidate-run-button\">Start Run</button>
+              </div>
+              <button id=\"more-candidates\">Show more candidates</button>
             </div>
-            <button id=\"more-candidates\">Show more candidates</button>
           </div>
         </div>
         <div>
@@ -2031,7 +2110,7 @@ INDEX_HTML = """
       <div class=\"progress-legend\">
         <span class=\"legend-chip analyzing\">Analyzing</span>
         <span class=\"legend-chip captured\">Captured</span>
-        <span class=\"legend-chip skipped\">Skipped</span>
+        <span class=\"legend-chip skipped\"><span id=\"skip-legend-label\">Skipped</span></span>
       </div>
       <div id=\"progress-feed\" class=\"progress-feed\"></div>
       <div class=\"activity-heading\">Activity Log</div>
@@ -2089,6 +2168,7 @@ INDEX_HTML = """
                 <th>Started</th>
                 <th>Finished</th>
                 <th>Original Paper</th>
+                <th>Abstract Screening</th>
                 <th>Action</th>
               </tr>
             </thead>
@@ -2115,6 +2195,7 @@ INDEX_HTML = """
     const sidebarRunsContainer = document.getElementById('sidebar-runs');
     const moreCandidatesButton = document.getElementById('more-candidates');
     const candidateRunButton = document.getElementById('candidate-run-button');
+    const skipAbstractCheckbox = document.getElementById('skip-abstract-checkbox');
     const selectedCandidateAction = document.getElementById('selected-candidate-action');
     const infoButton = document.getElementById('info-button');
     const themeToggle = document.getElementById('theme-toggle');
@@ -2137,6 +2218,7 @@ INDEX_HTML = """
     const progressSkippedSegment = document.getElementById('progress-skipped');
     const progressPendingSegment = document.getElementById('progress-pending');
     const progressStats = document.getElementById('progress-stats');
+    const skipLegendLabel = document.getElementById('skip-legend-label');
 
     const summaryInitialState = summaryContainer
       ? { html: summaryContainer.innerHTML, classList: Array.from(summaryContainer.classList) }
@@ -2168,9 +2250,17 @@ INDEX_HTML = """
     let runMetricLookup = new Map();
     const NO_METRICS_PLACEHOLDER = '__no_metrics__';
     const themeStorageKey = 'benchmonitor.theme';
+    let currentRunSkipMode = true;
     selectedCandidateAction.style.display = 'none';
     candidateRunButton.disabled = true;
     progressSummary.classList.remove('visible');
+
+    function refreshSkipLabel() {
+      if (skipLegendLabel) {
+        skipLegendLabel.textContent = currentRunSkipMode ? 'Skipped' : 'No report';
+      }
+    }
+    refreshSkipLabel();
 
     function toggleSearchStatus(message) {
       if (message) {
@@ -2232,9 +2322,13 @@ INDEX_HTML = """
         button.className = 'sidebar-run' + (currentRunId === run.id ? ' active' : '');
         const started = run.started_at ? new Date(run.started_at).toLocaleDateString() : '—';
         const statusLabel = run.status ? run.status.toUpperCase() : 'UNKNOWN';
+        const skipFlag = run.skip_abstract !== undefined ? Boolean(run.skip_abstract) : true;
+        const skipLabel = skipFlag
+          ? 'SKIP based on abstract scan: ON'
+          : 'SKIP based on abstract scan: OFF';
         button.innerHTML = `
           <strong>${escapeHtml(run.benchmark || 'Untitled')}</strong>
-          <span>${escapeHtml(statusLabel)} • ${escapeHtml(started)}</span>
+          <span>${escapeHtml(statusLabel)} • ${escapeHtml(started)} • ${escapeHtml(skipLabel)}</span>
         `;
         button.addEventListener('click', () => loadRun(run.id));
         sidebarRunsContainer.appendChild(button);
@@ -2521,6 +2615,9 @@ INDEX_HTML = """
     }
 
     function updateRunControls() {
+      if (skipAbstractCheckbox) {
+        skipAbstractCheckbox.disabled = runActive;
+      }
       if (runActive) {
         runButton.style.display = 'none';
         candidateRunButton.disabled = true;
@@ -2549,6 +2646,7 @@ INDEX_HTML = """
 
     function updateProgressBar() {
       if (!progressSummary) return;
+      refreshSkipLabel();
       const captured = capturedPapers.size;
       const skipped = skippedPapers.size;
       const pending = citationTotal > 0 ? Math.max(citationTotal - captured - skipped, 0) : 0;
@@ -2590,7 +2688,8 @@ INDEX_HTML = """
         progressPendingSegment.style.display = 'none';
       }
 
-      progressStats.textContent = `Captured ${captured} • Skipped ${skipped} • Remaining ${pending} of ${citationTotal}`;
+      const skippedLabel = currentRunSkipMode ? 'Skipped' : 'No report';
+      progressStats.textContent = `Captured ${captured} • ${skippedLabel} ${skipped} • Remaining ${pending} of ${citationTotal}`;
     }
 
     function ensureProgressItem(paperId, paper, index) {
@@ -2689,7 +2788,7 @@ INDEX_HTML = """
       const entry = ensureProgressItem(paperId, event.paper, event.index);
       if (!entry) return;
       entry.element.classList.add('state-analyzing');
-      entry.element.classList.remove('state-complete', 'state-skipped');
+      entry.element.classList.remove('state-complete', 'state-skipped', 'state-no-report');
       if (entry.statusNode) {
         entry.statusNode.innerHTML = '<span class="badge badge-analyzing">Analyzing</span> scanning artifacts';
       }
@@ -2720,12 +2819,22 @@ INDEX_HTML = """
         event.index,
       );
       if (!entry) return;
-      entry.element.classList.remove('state-analyzing', 'state-complete');
-      entry.element.classList.add('state-skipped');
+      entry.element.classList.remove('state-analyzing', 'state-complete', 'state-skipped', 'state-no-report');
+      const eventStatus = event.status === 'no_report' ? 'no_report' : 'skipped';
+      const stateClass = eventStatus === 'no_report' ? 'state-no-report' : 'state-skipped';
+      entry.element.classList.add(stateClass);
+      const defaultMessage =
+        eventStatus === 'no_report'
+          ? 'Does not report benchmark'
+          : 'Filtered out';
+      const labelText =
+        eventStatus === 'no_report' && !currentRunSkipMode ? 'No report' : 'Skipped';
+      const message = event.reason || defaultMessage;
       if (entry.statusNode) {
-        entry.statusNode.innerHTML = `<span class="badge badge-skip">Skipped</span> ${escapeHtml(event.reason || 'Filtered out')}`;
+        entry.statusNode.innerHTML = `<span class="badge badge-skip">${escapeHtml(labelText)}</span> ${escapeHtml(message)}`;
       }
       skippedPapers.add(String(paperId));
+      updateProgressBar();
       progressFeed.scrollTop = progressFeed.scrollHeight;
     }
 
@@ -2753,7 +2862,7 @@ INDEX_HTML = """
         event.index ?? null,
       );
       if (!entry) return;
-      entry.element.classList.remove('state-analyzing', 'state-skipped');
+      entry.element.classList.remove('state-analyzing', 'state-skipped', 'state-no-report');
       entry.element.classList.add('state-complete');
       if (entry.statusNode) {
         const approachCount = event.approaches ? event.approaches.length : 0;
@@ -2801,17 +2910,25 @@ INDEX_HTML = """
         );
         if (!entry) return;
 
-        entry.element.classList.remove('state-analyzing', 'state-complete', 'state-skipped');
+        entry.element.classList.remove('state-analyzing', 'state-complete', 'state-skipped', 'state-no-report');
         let statusHtml = '<span class="badge badge-analyzing">Queued</span> awaiting analysis';
         if (event.status === 'captured') {
           entry.element.classList.add('state-complete');
           const message = event.reason || 'Captured results';
           statusHtml = `<span class="badge badge-complete">Captured</span> ${escapeHtml(message)}`;
           capturedPapers.add(String(paperId));
-        } else if (event.status === 'skipped') {
-          entry.element.classList.add('state-skipped');
-          const message = event.reason || 'Skipped';
-          statusHtml = `<span class="badge badge-skip">Skipped</span> ${escapeHtml(message)}`;
+        } else if (event.status === 'skipped' || event.status === 'no_report') {
+          const eventStatus = event.status === 'no_report' ? 'no_report' : 'skipped';
+          const stateClass = eventStatus === 'no_report' ? 'state-no-report' : 'state-skipped';
+          entry.element.classList.add(stateClass);
+          const defaultMessage =
+            eventStatus === 'no_report'
+              ? 'Does not report benchmark'
+              : 'Filtered out';
+          const labelText =
+            eventStatus === 'no_report' && !currentRunSkipMode ? 'No report' : 'Skipped';
+          const message = event.reason || defaultMessage;
+          statusHtml = `<span class="badge badge-skip">${escapeHtml(labelText)}</span> ${escapeHtml(message)}`;
           skippedPapers.add(String(paperId));
         } else {
           entry.element.classList.add('state-analyzing');
@@ -2844,10 +2961,14 @@ INDEX_HTML = """
         const info = document.createElement('div');
         info.className = 'run-item-info';
         const startedAt = run.started_at ? new Date(run.started_at).toLocaleString() : '-';
+        const skipFlag = run.skip_abstract !== undefined ? Boolean(run.skip_abstract) : true;
         info.innerHTML = `
           <strong>${escapeHtml(run.benchmark)}</strong>
           Status: ${escapeHtml(run.status)}<br/>
-          Started: ${escapeHtml(startedAt)}
+          Started: ${escapeHtml(startedAt)}<br/>
+          ${escapeHtml(skipFlag
+            ? 'SKIP based on abstract scan: ON'
+            : 'SKIP based on abstract scan: OFF')}
         `;
         const button = document.createElement('button');
         button.textContent = 'View Results';
@@ -3025,6 +3146,9 @@ INDEX_HTML = """
         currentRunId = runId;
         const previouslyActive = runActive;
         runActive = Boolean(data.status && data.status !== 'completed');
+        const skipEnabled = data.skip_abstract !== undefined ? Boolean(data.skip_abstract) : true;
+        currentRunSkipMode = skipEnabled;
+        refreshSkipLabel();
         if (runActive) {
           progressPanel.classList.add('progress-active');
           showProgressPanel();
@@ -3048,6 +3172,7 @@ INDEX_HTML = """
           progressFeed.innerHTML = '<div class="empty-state">Waiting for tracker to initialize…</div>';
           progressSummary.classList.remove('visible');
         }
+        updateProgressBar();
         const paperInfo = data.original_paper
           ? `${data.original_paper.title || 'Unknown'} (${data.original_paper.year || '?'})`
           : (data.original_paper_id || 'N/A');
@@ -3057,6 +3182,9 @@ INDEX_HTML = """
           <div class="summary-entry"><span>Status</span><span>${escapeHtml(data.status)}</span></div>
           <div class="summary-entry"><span>Launched</span><span>${data.started_at ? escapeHtml(new Date(data.started_at).toLocaleString()) : '-'}</span></div>
           <div class="summary-entry"><span>Original</span><span>${escapeHtml(paperInfo)}</span></div>
+          <div class="summary-entry"><span>Abstract screening</span><span>${escapeHtml(skipEnabled
+            ? 'SKIP based on abstract scan: ON'
+            : 'SKIP based on abstract scan: OFF')}</span></div>
         `;
         showCandidateSummary();
         if (data.original_paper) {
@@ -3819,7 +3947,7 @@ INDEX_HTML = """
         const runs = data.runs || [];
         if (!runs.length) {
           adminPanelMessage.textContent = 'No completed runs yet.';
-          adminRunsBody.innerHTML = '<tr><td colspan="5">No completed runs found.</td></tr>';
+          adminRunsBody.innerHTML = '<tr><td colspan="6">No completed runs found.</td></tr>';
           return;
         }
         adminPanelMessage.textContent = '';
@@ -3843,6 +3971,13 @@ INDEX_HTML = """
           paperCell.textContent = run.original_paper_id || '';
           tr.appendChild(paperCell);
 
+          const skipCell = document.createElement('td');
+          const skipFlag = run.skip_abstract !== undefined ? Boolean(run.skip_abstract) : true;
+          skipCell.textContent = skipFlag
+            ? 'SKIP based on abstract scan: ON'
+            : 'SKIP based on abstract scan: OFF';
+          tr.appendChild(skipCell);
+
           const actionCell = document.createElement('td');
           const deleteButton = document.createElement('button');
           deleteButton.className = 'admin-delete';
@@ -3857,7 +3992,7 @@ INDEX_HTML = """
       } catch (error) {
         console.error(error);
         adminPanelMessage.textContent = 'Unable to load completed runs.';
-        adminRunsBody.innerHTML = '<tr><td colspan="5">Unable to load completed runs.</td></tr>';
+        adminRunsBody.innerHTML = '<tr><td colspan="6">Unable to load completed runs.</td></tr>';
       }
     }
 
@@ -3934,7 +4069,11 @@ INDEX_HTML = """
       summaryContainer.classList.add('empty-state');
       originalPaperContainer.innerHTML = 'Original paper details will appear here.';
       originalPaperContainer.classList.add('muted');
-      postActivity('Submitting run request...', { benchmark });
+      const skipEnabled = skipAbstractCheckbox ? Boolean(skipAbstractCheckbox.checked) : true;
+      currentRunSkipMode = skipEnabled;
+      refreshSkipLabel();
+      updateProgressBar();
+      postActivity('Submitting run request...', { benchmark, skip_abstract: skipEnabled });
       console.log('Submitting run request', benchmark);
 
       try {
@@ -3947,6 +4086,7 @@ INDEX_HTML = """
             paper_id: selectedCandidateId,
             use_responses: true,
             paper_payload: selectedPaper,
+            skip_abstract: skipEnabled,
           }),
         });
         if (!response.ok) {
@@ -3956,6 +4096,11 @@ INDEX_HTML = """
         const data = await response.json();
         currentRunId = data.run_id;
         postActivity(`Run started (${currentRunId})`);
+        postActivity(
+          skipEnabled
+            ? 'SKIP based on abstract scan: ON'
+            : 'SKIP based on abstract scan: OFF',
+        );
         openStream(currentRunId);
         loadRecentRuns();
         candidatesContainer.innerHTML = '<div class="empty-state">Run in progress. Candidate list hidden.</div>';
@@ -4017,19 +4162,41 @@ INDEX_HTML = """
           registerMetricSchema(event.metrics || []);
           renderResultsPanel('No metrics recorded yet.');
           break;
+        case 'benchmark_name': {
+          const detected = typeof event.name === 'string' ? event.name : '';
+          postActivity('Benchmark name updated', detected ? { benchmark: detected } : undefined);
+          if (detected) {
+            recentRuns = recentRuns.map((run) =>
+              run.id === String(event.run_id) ? { ...run, benchmark: detected } : run,
+            );
+            renderSidebarRuns(recentRuns);
+            if (currentRunId && String(event.run_id) === currentRunId) {
+              loadRun(currentRunId);
+            }
+            loadRecentRuns();
+          }
+          break;
+        }
         case 'citation':
           postActivity(`Analyzing citation #${event.index}`, event.paper);
           markAnalyzing(event);
           break;
-        case 'citation_skip':
-          postActivity(`Citation skipped #${event.index}`, { paper_id: event.paper_id, reason: event.reason });
+        case 'citation_skip': {
+          const isNoReport =
+            event.status === 'no_report' ||
+            (!currentRunSkipMode &&
+              typeof event.reason === 'string' &&
+              event.reason.toLowerCase().trim() === 'does not report benchmark');
+          const activityLabel = isNoReport
+            ? `Citation #${event.index} • No benchmark report`
+            : `Citation skipped #${event.index}`;
+          postActivity(activityLabel, { paper_id: event.paper_id, reason: event.reason });
           markSkipped(event);
           if (event.paper_id) {
             capturedPapers.delete(String(event.paper_id));
-            skippedPapers.add(String(event.paper_id));
-            updateProgressBar();
           }
           break;
+        }
         case 'entry_added':
           postActivity('Citation captured', { paper_id: event.paper_id, approaches: (event.approaches ? event.approaches.length : 0) });
           markCaptured(event);
@@ -4245,25 +4412,13 @@ def favicon() -> HTMLResponse:
 @app.on_event("startup")
 def _create_tables() -> None:
     Base.metadata.create_all(bind=engine_write)
-    .paper-title-link {
-      display: inline-block;
-      max-width: 100%;
-      text-decoration: none;
-      color: inherit;
-      border-bottom: 1px solid transparent;
-      transition: color 0.15s ease, border-color 0.15s ease;
-      word-break: break-word;
-      hyphens: auto;
-    }
-
-    .paper-title-link:hover,
-    .paper-title-link:focus {
-      color: var(--accent);
-      border-color: var(--accent-muted);
-    }
-
-    .paper-title-link[data-disabled='true'] {
-      cursor: default;
-      border-color: transparent;
-      color: inherit;
-    }
+    with engine_write.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE runs "
+                "ADD COLUMN IF NOT EXISTS skip_abstract BOOLEAN NOT NULL DEFAULT TRUE"
+            )
+        )
+        conn.execute(
+            text("ALTER TABLE runs ALTER COLUMN skip_abstract SET DEFAULT TRUE")
+        )

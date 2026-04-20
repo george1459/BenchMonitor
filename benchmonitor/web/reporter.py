@@ -130,6 +130,16 @@ class StreamingReporter(TrackerReporter):
             run.benchmark = benchmark_clean
         self._emit({"type": "status", "message": f"Starting benchmark {benchmark_clean}"})
 
+    def log_benchmark_name_update(self, benchmark_name: str) -> None:
+        cleaned = self._clean_value(benchmark_name)
+        if not cleaned:
+            return
+        run = self.db.get(models.Run, self.run_id)
+        if run:
+            run.benchmark = cleaned
+            self.db.flush()
+        self._emit({"type": "benchmark_name", "name": cleaned})
+
     def log_original_paper(self, paper: dict) -> None:
         run = self.db.get(models.Run, self.run_id)
         if run:
@@ -237,7 +247,17 @@ class StreamingReporter(TrackerReporter):
         )
 
     def log_citation_skip(self, index: int, paper: dict, reason: str) -> None:
-        self._upsert_progress(index, paper, "skipped", reason=reason)
+        run = self.db.get(models.Run, self.run_id)
+        skip_mode = True
+        if run and hasattr(run, "skip_abstract"):
+            skip_mode = bool(run.skip_abstract)
+        normalized_reason = (reason or "").strip().lower()
+        is_no_report = normalized_reason == "does not report benchmark"
+        status = "skipped"
+        if not skip_mode and is_no_report:
+            status = "no_report"
+
+        self._upsert_progress(index, paper, status, reason=reason)
         self._emit(
             {
                 "type": "citation_skip",
@@ -251,6 +271,7 @@ class StreamingReporter(TrackerReporter):
                 ),
                 "authors": self._clean_value(self._extract_author_names(paper)),
                 "reason": reason,
+                "status": status,
             }
         )
 

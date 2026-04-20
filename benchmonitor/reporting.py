@@ -22,6 +22,9 @@ class TrackerReporter:
     def log_original_paper(self, paper: dict) -> None:
         return None
 
+    def log_benchmark_name_update(self, benchmark_name: str) -> None:
+        return None
+
     def log_metric_schema(self, metrics: Sequence["MetricDefinition"]) -> None:
         return None
 
@@ -163,6 +166,10 @@ class RichReporter(TrackerReporter):
                     border_style="yellow",
                 )
             )
+
+    def log_benchmark_name_update(self, benchmark_name: str) -> None:
+        cleaned = benchmark_name or "(unknown)"
+        self.console.print(f"[cyan]Detected benchmark name: [bold]{cleaned}[/bold][/cyan]")
 
     def _build_table(
         self,

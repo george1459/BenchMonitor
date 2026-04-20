@@ -28,6 +28,7 @@ from .llm_chains import (
     PaperBenchmarkAnalysis,
     RankedApproachSummary,
     ReportedMetric,
+    get_benchmark_identity_prompt_parser,
     get_citation_prompt_parser,
     get_metric_prompt_parser,
     get_ranking_prompt_parser,
@@ -104,6 +105,7 @@ class BenchmarkTracker:
         self.citation_prompt, self.citation_parser = get_citation_prompt_parser()
         self.relevance_prompt, self.relevance_parser = get_relevance_prompt_parser()
         self.ranking_prompt, self.ranking_parser = get_ranking_prompt_parser()
+        self.identity_prompt, self.identity_parser = get_benchmark_identity_prompt_parser()
         self.reporter = reporter or NullReporter()
 
     def analyze_benchmark(
@@ -117,6 +119,13 @@ class BenchmarkTracker:
         self.reporter.log_original_paper(original)
         self.reporter.log_metric_extraction_start(original)
         metrics = self._extract_metrics(benchmark_name, original)
+        detected_name = self._identify_benchmark_name(benchmark_name, original)
+        if detected_name and detected_name.strip():
+            current_lower = benchmark_name.strip().lower()
+            detected_lower = detected_name.strip().lower()
+            if not current_lower or detected_lower != current_lower:
+                benchmark_name = detected_name.strip()
+                self.reporter.log_benchmark_name_update(benchmark_name)
         self.reporter.log_metric_extraction_complete(original, len(metrics))
         metric_lookup = {m.name.lower(): m.name for m in metrics}
         entries: List[BenchmarkEntry] = []
@@ -205,6 +214,38 @@ class BenchmarkTracker:
             raise RuntimeError("LLM could not identify metrics for the benchmark.")
         return response.metrics
 
+    def _identify_benchmark_name(self, fallback_name: str, paper: dict) -> Optional[str]:
+        text, file_urls = self._prepare_context(paper)
+        if not text and not (self.use_responses and file_urls):
+            return None
+        prompt_vars = {
+            "fallback_name": fallback_name,
+            "paper_title": paper.get("title", ""),
+            "paper_text": text or "Refer to the attached PDF.",
+        }
+        try:
+            raw = self._invoke_prompt(
+                self.identity_prompt,
+                prompt_vars,
+                file_urls,
+                parser=self.identity_parser,
+            )
+            identity = self._parse_llm_output(self.identity_parser, raw, "benchmark naming")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Benchmark name identification failed: %s", exc)
+            return None
+
+        name = getattr(identity, "benchmark_name", None)
+        if not isinstance(name, str):
+            return None
+        cleaned = name.strip()
+        if not cleaned:
+            return None
+        fallback_normalized = fallback_name.strip().lower()
+        if fallback_normalized and cleaned.lower() == fallback_normalized:
+            return fallback_name.strip() or cleaned
+        return cleaned
+
     def _analyze_citation(
         self,
         benchmark_name: str,
@@ -225,7 +266,8 @@ class BenchmarkTracker:
                 screening_text = first_page
                 screening_source = "first page of PDF"
 
-        if screening_text and not force_process:
+        screening_enabled = getattr(self.config, "skip_abstract_screening", True)
+        if screening_text and not force_process and screening_enabled:
             should_run, reason = self._should_process_citation(benchmark_name, paper, screening_text)
             if not should_run:
                 reason_text = reason or f"{screening_source or 'Screening'} suggests no benchmark experiments"

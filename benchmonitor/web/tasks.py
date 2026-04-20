@@ -71,6 +71,7 @@ class RunManager:
         use_responses: bool,
         model: str | None,
         original_paper: Optional[dict],
+        skip_abstract: bool,
     ) -> None:
         """Start a background benchmark run."""
         loop = self._loop
@@ -81,7 +82,7 @@ class RunManager:
                 loop = asyncio.get_event_loop_policy().get_event_loop()
             self.set_loop(loop)
         loop.create_task(
-            self._execute_run(run_id, benchmark, use_responses, model, original_paper)
+            self._execute_run(run_id, benchmark, use_responses, model, original_paper, skip_abstract)
         )
 
     async def _execute_run(
@@ -91,6 +92,7 @@ class RunManager:
         use_responses: bool,
         model: str | None,
         original_paper: Optional[dict],
+        skip_abstract: bool,
     ) -> None:
         def _run_sync():
             with get_session(write=True) as session:
@@ -101,7 +103,7 @@ class RunManager:
                 run.started_at = datetime.utcnow()
             self.publish(run_id, {"type": "status", "message": "Initializing tracker"})
             try:
-                self._perform_run(run_id, benchmark, use_responses, model, original_paper)
+                self._perform_run(run_id, benchmark, use_responses, model, original_paper, skip_abstract)
             except Exception as exc:  # noqa: BLE001
                 with get_session(write=True) as session:
                     reporter = StreamingReporter(
@@ -145,6 +147,7 @@ class RunManager:
         use_responses: bool,
         model: str | None,
         original_paper: Optional[dict],
+        skip_abstract: bool,
     ) -> None:
         if not use_responses:
             raise ValueError("Web runs currently require use_responses=True")
@@ -158,6 +161,7 @@ class RunManager:
 
             config = TrackerConfig.from_env()
             config.use_openai_responses = use_responses
+            config.skip_abstract_screening = bool(skip_abstract)
             if model:
                 config.llm_model = model
 

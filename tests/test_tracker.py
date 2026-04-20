@@ -136,7 +136,13 @@ def test_pdf_attachment_added_for_hybridqa_live():
     assert any(
         pydantic_type is BenchmarkRelevance for _, pydantic_type in responses_client.calls
     ), "Relevance screening prompt was not invoked."
-    citation_payload, pydantic_type = responses_client.calls[-1]
+    citation_calls = [
+        (payload, pydantic_type)
+        for payload, pydantic_type in responses_client.calls
+        if pydantic_type is PaperBenchmarkAnalysis
+    ]
+    assert citation_calls, "Citation analysis prompt was not invoked."
+    citation_payload, pydantic_type = citation_calls[-1]
     assert any(
         block.get("type") == "input_file" and block.get("file_url") == paper["openAccessPdf"]["url"]
         for message in citation_payload

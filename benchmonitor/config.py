@@ -21,6 +21,7 @@ class TrackerConfig:
     citation_workers: int = 3
     admin_password: str = "admin"
     admin_username: str = "admin"
+    skip_abstract_screening: bool = True
 
     @classmethod
     def from_env(
@@ -46,6 +47,7 @@ class TrackerConfig:
             raise ValueError(
                 "SEMANTIC_SCHOLAR_API_KEY must be set in the environment before running BenchMonitor."
             )
+        skip_flag = str(env.get("BENCHMONITOR_SKIP_ABSTRACT_SCREENING", "1")).lower()
         return cls(
             semantic_scholar_api_key=api_key,
             llm_model=env.get("BENCHMONITOR_LLM_MODEL"),
@@ -54,4 +56,5 @@ class TrackerConfig:
             citation_workers=int(env.get("BENCHMONITOR_CITATION_WORKERS", "3")),
             admin_password=env.get("BENCHMONITOR_ADMIN_PASSWORD", "admin"),
             admin_username=env.get("BENCHMONITOR_ADMIN_USERNAME", "admin"),
+            skip_abstract_screening=skip_flag not in {"0", "false", "off"},
         )
